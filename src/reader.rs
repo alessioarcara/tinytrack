@@ -216,6 +216,8 @@ fn read_json_blob<T: serde::de::DeserializeOwned>(path: &Path, key: Option<&Mast
 }
 
 fn scan_subdir(run_path: &Path, sub: &str, is_sys: bool, key: Option<&MasterKey>, run: &mut RunState) {
+    // A shard that is gone takes its points with it.
+    run.files.retain(|rel, t| t.is_sys != is_sys || run_path.join(rel).is_file());
     let Ok(entries) = fs::read_dir(run_path.join(sub)) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -238,6 +240,15 @@ fn parse_shard_attempt(filename: &str) -> Option<(String, u32)> {
 fn tail_file(path: &Path, tail: &mut FileTail, key: Option<&MasterKey>) -> io::Result<()> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
+    // A re-import writes the shard again under the same name, with another salt: what was read of the old one
+    // is dropped, and the new one is read from its start.
+    if tail.header_read {
+        let mut head = [0u8; HEADER_LEN];
+        if len < tail.offset || file.read_exact(&mut head).is_err() || head[5..] != tail.salt {
+            let shard = std::mem::take(&mut tail.shard);
+            *tail = FileTail { is_sys: tail.is_sys, shard, attempt: tail.attempt, ..Default::default() };
+        }
+    }
     if len <= tail.offset { return Ok(()); }
     file.seek(SeekFrom::Start(tail.offset))?;
     let mut buf = Vec::with_capacity((len - tail.offset) as usize);
