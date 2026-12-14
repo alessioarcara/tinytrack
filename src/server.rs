@@ -1,4 +1,5 @@
 use crate::crypto::{hex_encode, MasterKey};
+use crate::import::convert_tensorboard_dir;
 use crate::reader::Store;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -162,7 +163,8 @@ impl SourceManager {
         self.sync_status = Arc::clone(&status);
         self.stop_flag = Some(Arc::clone(&stop));
 
-        thread::spawn(move || sync_loop(target, cache_dir, interval, trigger, inc_media, stop, status));
+        let key = self.key.clone();
+        thread::spawn(move || sync_loop(target, cache_dir, key, interval, trigger, inc_media, stop, status));
         Ok(self.status_json())
     }
 
@@ -1041,8 +1043,8 @@ pub fn ssh_remote_has_media(ssh_spec: &str, default_dir: &str) -> bool {
 }
 
 /// rsync filters that copy only what a run is made of (`docs/storage-format.md`), one level under the
-/// remote directory: anything else there (a home directory, datasets, checkpoints) is never listed past
-/// its first level, nor copied.
+/// remote directory, and TensorBoard logs up to four directories down. Anything else there (a home
+/// directory, datasets, checkpoints) is not copied, and not listed past the fourth level.
 fn sync_filters(include_media: bool) -> Vec<&'static str> {
     let mut filters = vec!["--prune-empty-dirs"];
     if !include_media {
@@ -1055,6 +1057,14 @@ fn sync_filters(include_media: bool) -> Vec<&'static str> {
         "--include=/*/events/***",
         "--include=/*/sys/***",
         "--include=/*/media/***",
+        "--include=/*/*/",
+        "--include=/*/*/*/",
+        "--include=/*/*/*/*/",
+        "--include=/*tfevents*",
+        "--include=/*/*tfevents*",
+        "--include=/*/*/*tfevents*",
+        "--include=/*/*/*/*tfevents*",
+        "--include=/*/*/*/*/*tfevents*",
         "--exclude=*",
     ]);
     filters
@@ -1063,6 +1073,7 @@ fn sync_filters(include_media: bool) -> Vec<&'static str> {
 fn sync_loop(
     target: SshTarget,
     cache_dir: PathBuf,
+    key: Option<MasterKey>,
     sync_interval_secs: Arc<AtomicU64>,
     sync_now: Arc<AtomicBool>,
     include_media: Arc<AtomicBool>,
@@ -1086,6 +1097,12 @@ fn sync_loop(
             .arg(&remote_src)
             .arg(&local_dst)
             .output();
+
+        // TensorBoard logs that came with the sync become runs next to the native ones; a log that did not
+        // change since the last sync is skipped by its import stamp.
+        if matches!(&res, Ok(out) if out.status.success()) {
+            let _ = convert_tensorboard_dir(&cache_dir, &cache_dir, key.clone());
+        }
 
         if let Ok(mut st) = status.lock() {
             st.syncing = false;
@@ -1191,7 +1208,9 @@ mod tests {
             "run-a/events/r0000_a0001.bin",
             "run-a/sys/node01_a0001.bin",
             "run-a/media/0001000_a8f3c1.enc",
+            "logs/exp/version_0/tb/events.out.tfevents.1.host",
             "run-a/checkpoints/last.ckpt",
+            "a/b/c/d/e/events.out.tfevents.1.host",
             "datasets/images/0001.png",
             "notes.txt",
         ];
@@ -1217,8 +1236,8 @@ mod tests {
             found
         };
 
-        assert_eq!(copied(true), files[..5].to_vec());
-        assert_eq!(copied(false), files[..4].to_vec());
+        assert_eq!(copied(true), files[..6].to_vec());
+        assert_eq!(copied(false), [&files[..4], &files[5..6]].concat());
         let _ = fs::remove_dir_all(&base);
     }
 
