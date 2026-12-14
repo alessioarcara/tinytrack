@@ -2037,7 +2037,7 @@ const KITTY_DIACRITICS: [char; 297] = [
 /// For tmux: each Kitty command of `seq` in a passthrough, and each image as a virtual placement (`U=1`),
 /// shown where the placeholder cells are instead of at the cursor.
 pub(crate) fn tmux_wrap_kitty(seq: &str) -> String {
-    let mut out = String::with_capacity(seq.len() + seq.len() / 64 + 64);
+    let mut out = String::with_capacity(seq.len() + 64);
     let mut rest = seq;
     while let Some(start) = rest.find("\x1b_G") {
         let Some(len) = rest[start..].find("\x1b\\") else { break };
@@ -2068,7 +2068,8 @@ fn kitty_out(seq: &str) -> Cow<'_, str> {
 }
 
 /// Fill each rect with the placeholder cells of its image: the n-th rect shows image n, named by the colour
-/// of its cells. tmux draws them as any text, so the image follows its pane.
+/// of its cells. tmux draws them as any text, so the image follows its pane. The colour is one of the 255
+/// indexed ones, which tmux passes on unchanged: images past the 255th are not shown.
 pub(crate) fn stamp_kitty_placeholders(buf: &mut Buffer, rects: &[Rect]) {
     for (slot, rect) in rects.iter().enumerate().take(255) {
         for (dy, row) in KITTY_DIACRITICS.iter().enumerate().take(rect.height as usize) {
@@ -7675,17 +7676,25 @@ impl App {
                 || (self.render_mode == RenderMode::Auto && self.kitty_supported))
     }
 
+    /// Whether an image is drawn in `rect`: large enough, and not under the autocomplete popup.
+    fn kitty_rect_shown(&self, rect: Rect) -> bool {
+        rect.width >= 6
+            && rect.height >= 3
+            && !self.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, rect))
+    }
+
+    /// A fullscreen plot gives way to the autocomplete popup.
+    fn kitty_plots_suppressed(&self) -> bool {
+        matches!(self.mode, Mode::Fullscreen(_)) && self.hits.ac_popup.is_some()
+    }
+
     /// The rects of the images of this frame, in the order the main loop numbers them.
     fn kitty_slot_rects(&self) -> Vec<Rect> {
-        let popup = self.hits.ac_popup;
-        let shown = |r: &Rect| {
-            r.width >= 6 && r.height >= 3 && !popup.map_or(false, |ac| rects_overlap(ac, *r))
-        };
-        let plots = !(matches!(self.mode, Mode::Fullscreen(_)) && popup.is_some());
-        let plots = self.kitty_plots.iter().map(|kp| kp.rect).filter(|r| plots && shown(r));
-        let media = self.kitty_media.iter().map(|(r, _)| *r).filter(shown);
-        let thumbs = self.kitty_media_thumbs.iter().map(|(r, _)| *r).filter(shown);
-        plots.chain(media).chain(thumbs).collect()
+        let plots = !self.kitty_plots_suppressed();
+        let plots = self.kitty_plots.iter().map(|kp| kp.rect).filter(|_| plots);
+        let media = self.kitty_media.iter().map(|(rect, _)| *rect);
+        let thumbs = self.kitty_media_thumbs.iter().map(|(rect, _)| *rect);
+        plots.chain(media).chain(thumbs).filter(|rect| self.kitty_rect_shown(*rect)).collect()
     }
 
     fn use_kitty(&self) -> bool {
@@ -11146,8 +11155,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
             })?;
             let kitty_enabled = app.kitty_enabled();
             if kitty_enabled || last_kitty_count > 0 {
-                let suppress_fullscreen_kitty =
-                    matches!(app.mode, Mode::Fullscreen(_)) && app.hits.ac_popup.is_some();
+                let suppress_fullscreen_kitty = app.kitty_plots_suppressed();
                 let frame_hash = if kitty_enabled {
                     compute_kitty_frame_hash(
                         &app.kitty_plots,
@@ -11179,10 +11187,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                     let mut img_id = 0usize;
                     if kitty_enabled {
                         for kp in &app.kitty_plots {
-                            if suppress_fullscreen_kitty || kp.rect.width < 6 || kp.rect.height < 3 {
-                                continue;
-                            }
-                            if app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, kp.rect)) {
+                            if suppress_fullscreen_kitty || !app.kitty_rect_shown(kp.rect) {
                                 continue;
                             }
                             img_id += 1;
@@ -11214,10 +11219,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                             }
                         }
                         if let Some((rect, ref png)) = app.kitty_media {
-                            if rect.width >= 6
-                                && rect.height >= 3
-                                && !app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, rect))
-                            {
+                            if app.kitty_rect_shown(rect) {
                                 img_id += 1;
                                 new_slot_hashes.push(0);
                                 kbuf.push_str(&format!("\x1b[{};{}H", rect.y + 1, rect.x + 1));
@@ -11230,10 +11232,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                             }
                         }
                         for (rect, png) in &app.kitty_media_thumbs {
-                            if rect.width < 6 || rect.height < 3 {
-                                continue;
-                            }
-                            if app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, *rect)) {
+                            if !app.kitty_rect_shown(*rect) {
                                 continue;
                             }
                             img_id += 1;
