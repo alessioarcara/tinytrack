@@ -995,6 +995,86 @@ fn build_ssh_transport(target: &SshTarget) -> String {
     parts.join(" ")
 }
 
+/// Whether an SSH spec names a host only: the remote directory is then the home, where runs must be looked for.
+pub fn ssh_spec_has_no_dir(ssh_spec: &str, default_dir: &str) -> bool {
+    parse_ssh_spec(ssh_spec, default_dir).map_or(false, |t| t.remote_dir == ".")
+}
+
+/// A remote directory that can be opened: how many runs it holds, of which kind, and when one last changed
+/// (seconds since the epoch, 0 when the remote `find` cannot tell).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunDir {
+    pub dir: String,
+    pub runs: usize,
+    pub native: bool,
+    pub tensorboard: bool,
+    pub modified_s: u64,
+}
+
+/// The directories that can be opened, from the run markers found under a remote directory, one per line
+/// as `path` or `mtime<TAB>path`: `meta.enc` for a native run, `.tfevents` for a TensorBoard log.
+/// A directory whose only run is itself a directory of runs is left out. Sorted by name.
+fn group_run_dirs(found: &str) -> Vec<RunDir> {
+    #[derive(Default)]
+    struct Seen<'a> {
+        runs: std::collections::BTreeSet<&'a str>,
+        native: bool,
+        tensorboard: bool,
+        modified_s: u64,
+    }
+    let mut dirs: std::collections::BTreeMap<&str, Seen> = Default::default();
+    for line in found.lines() {
+        let (modified_s, path) = match line.trim().split_once('\t') {
+            Some((secs, path)) => (secs.parse::<f64>().map_or(0, |s| s as u64), path),
+            None => (0, line.trim()),
+        };
+        let path = path.trim_start_matches("./");
+        let native = path.ends_with("/meta.enc");
+        let tensorboard = path.rsplit('/').next().map_or(false, |f| f.contains("tfevents"));
+        let Some((run, _)) = path.rsplit_once('/').filter(|_| native || tensorboard) else { continue };
+        let Some((dir, _)) = run.rsplit_once('/') else { continue };
+        let seen = dirs.entry(dir).or_default();
+        seen.runs.insert(run);
+        seen.native |= native;
+        seen.tensorboard |= tensorboard;
+        seen.modified_s = seen.modified_s.max(modified_s);
+    }
+    dirs.iter()
+        .filter(|(_, seen)| !(seen.runs.len() == 1 && seen.runs.iter().all(|run| dirs.contains_key(run))))
+        .map(|(dir, seen)| RunDir {
+            dir: dir.to_string(),
+            runs: seen.runs.len(),
+            native: seen.native,
+            tensorboard: seen.tensorboard,
+            modified_s: seen.modified_s,
+        })
+        .collect()
+}
+
+/// Over the authenticated ControlMaster, the directories under the remote directory that hold runs or
+/// TensorBoard logs (hidden directories skipped), for choosing one when none was given.
+pub fn ssh_list_run_dirs(ssh_spec: &str, default_dir: &str) -> Vec<RunDir> {
+    let Ok(target) = parse_ssh_spec(ssh_spec, default_dir) else {
+        return Vec::new();
+    };
+    let sock_opt = format!("ControlPath={}", ssh_sock_path(&target).display());
+    let quoted_dir = format!("'{}'", target.remote_dir.replace('\'', "'\\''"));
+    // GNU find gives the modification time; where -printf is missing, the paths alone.
+    let find = format!(
+        "find {quoted_dir} -mindepth 1 -maxdepth 10 -name '.*' -prune -o \\( -name meta.enc -o -name '*tfevents*' \\)"
+    );
+    let remote_cmd = format!("{{ {find} -printf '%T@\\t%p\\n' 2>/dev/null || {find} -print 2>/dev/null; }} | head -n 20000");
+    Command::new("ssh")
+        .args(&target.ssh_opts)
+        .args(["-n", "-o", "ControlMaster=auto", "-o", &sock_opt, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+        .args([&target.host, &remote_cmd])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| group_run_dirs(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
 const REMOTE_MEDIA_SENTINEL: &str = "__TT_HAS_MEDIA__";
 
 fn parse_remote_has_media_output(stdout: &[u8]) -> bool {
@@ -1395,6 +1475,28 @@ mod tests {
             final_lines.iter().any(|l| l.contains("GOT:secret42")),
             "expected GOT:secret42 in {final_lines:?}"
         );
+    }
+
+    #[test]
+    fn group_run_dirs_offers_the_directories_that_hold_runs() {
+        let found = "Welcome to cluster login-01!\n\
+            100.5\t./exp/runs/a/meta.enc\n\
+            300.0\t./exp/runs/b/meta.enc\n\
+            ./logs/tb/events.out.tfevents.1.host\n\
+            200.0\t./logs/tb/v0/events.out.tfevents.1.host\n\
+            ./logs/tb/v1/events.out.tfevents.1.host\n\
+            ./single/events.out.tfevents.1.host\n\
+            ./notes/meta.enc.bak\n";
+        let dir = |dir: &str, native, modified_s| RunDir {
+            dir: dir.to_string(),
+            runs: 2,
+            native,
+            tensorboard: !native,
+            modified_s,
+        };
+        // `logs` holds only `logs/tb`, itself offered; a log at the top of the home has no directory to offer.
+        assert_eq!(group_run_dirs(found), vec![dir("exp/runs", true, 300), dir("logs/tb", false, 200)]);
+        assert!(group_run_dirs("").is_empty());
     }
 
     #[test]
