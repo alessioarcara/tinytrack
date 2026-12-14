@@ -61,7 +61,7 @@ Also works with `--wandb <entity/project>`, `--swanlab <user/project>`, or `--te
 | `/media` | Open the interactive Image & Video media viewer (live looping video playback + Kitty Graphics PNG previews; also via `− media (N)` cards) |
 | `/show <run>` | Inspect a single run's config, summary, and metric sparklines |
 | `/plot <metric>` | Open high-res multi-run chart (autocompletes metrics) |
-| `/render <auto\|kitty\|braille\|halfblock>` | Choose plot renderer (Retina 2x anti-aliased Kitty Graphics with `o=z` compression & per-plot cache auto-enabled on Ghostty/Kitty/WezTerm; automatic Braille fallback on `Apple_Terminal`/`dumb`) |
+| `/render <auto\|kitty\|braille\|halfblock>` | Choose plot renderer (Retina 2x anti-aliased Kitty Graphics with `o=z` compression & per-plot cache auto-enabled on Ghostty/Kitty/WezTerm, and inside tmux on Ghostty/Kitty with `set -g allow-passthrough on`; automatic Braille fallback on `Apple_Terminal`/`dumb`) |
 | `/diff` | Side-by-side config & latest metric diff for selected runs |
 | `/ema <0.0..0.99>` | Adjust EMA smoothing factor live (hotkey: `e`) |
 | `/xaxis <step\|time\|metric>` | Switch X-axis on the focused plot (metric-vs-metric joined by step; hotkey: `x`) |

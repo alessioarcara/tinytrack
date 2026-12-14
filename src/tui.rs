@@ -27,6 +27,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout as RLayout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
@@ -36,6 +37,7 @@ use ratatui::widgets::{
     Paragraph, Wrap,
 };
 use ratatui::{Frame, Terminal};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -398,7 +400,28 @@ impl RenderMode {
     }
 }
 
+/// Set when the images go through tmux: commands in a passthrough, images shown by placeholder cells.
+static TMUX_KITTY: AtomicBool = AtomicBool::new(false);
+
+/// tmux hides the terminal it runs in: ask it for that terminal, and whether it lets its commands through.
+fn detect_tmux_kitty() -> bool {
+    let asked = Command::new("tmux")
+        .args(["display-message", "-p", "#{client_termname} #{allow-passthrough}"])
+        .stderr(Stdio::null())
+        .output();
+    let Ok(asked) = asked else { return false };
+    let answer = String::from_utf8_lossy(&asked.stdout).to_ascii_lowercase();
+    let mut words = answer.split_whitespace();
+    let (term, passthrough) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    (term.contains("kitty") || term.contains("ghostty")) && matches!(passthrough, "on" | "all")
+}
+
 fn detect_kitty_graphics() -> bool {
+    if env::var("TMUX").map(|v| !v.is_empty()).unwrap_or(false) {
+        let through = detect_tmux_kitty();
+        TMUX_KITTY.store(through, Ordering::Relaxed);
+        return through;
+    }
     if env::var("KITTY_WINDOW_ID").map(|v| !v.is_empty()).unwrap_or(false) {
         return true;
     }
@@ -1976,6 +1999,90 @@ pub(crate) fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// The marks that give a placeholder cell its row and its column, in the order of the Kitty graphics protocol
+/// (`rowcolumn-diacritics.txt`): an image of at most 297 x 297 cells.
+const KITTY_DIACRITICS: [char; 297] = [
+    '\u{0305}', '\u{030D}', '\u{030E}', '\u{0310}', '\u{0312}', '\u{033D}', '\u{033E}', '\u{033F}', '\u{0346}', '\u{034A}',
+    '\u{034B}', '\u{034C}', '\u{0350}', '\u{0351}', '\u{0352}', '\u{0357}', '\u{035B}', '\u{0363}', '\u{0364}', '\u{0365}',
+    '\u{0366}', '\u{0367}', '\u{0368}', '\u{0369}', '\u{036A}', '\u{036B}', '\u{036C}', '\u{036D}', '\u{036E}', '\u{036F}',
+    '\u{0483}', '\u{0484}', '\u{0485}', '\u{0486}', '\u{0487}', '\u{0592}', '\u{0593}', '\u{0594}', '\u{0595}', '\u{0597}',
+    '\u{0598}', '\u{0599}', '\u{059C}', '\u{059D}', '\u{059E}', '\u{059F}', '\u{05A0}', '\u{05A1}', '\u{05A8}', '\u{05A9}',
+    '\u{05AB}', '\u{05AC}', '\u{05AF}', '\u{05C4}', '\u{0610}', '\u{0611}', '\u{0612}', '\u{0613}', '\u{0614}', '\u{0615}',
+    '\u{0616}', '\u{0617}', '\u{0657}', '\u{0658}', '\u{0659}', '\u{065A}', '\u{065B}', '\u{065D}', '\u{065E}', '\u{06D6}',
+    '\u{06D7}', '\u{06D8}', '\u{06D9}', '\u{06DA}', '\u{06DB}', '\u{06DC}', '\u{06DF}', '\u{06E0}', '\u{06E1}', '\u{06E2}',
+    '\u{06E4}', '\u{06E7}', '\u{06E8}', '\u{06EB}', '\u{06EC}', '\u{0730}', '\u{0732}', '\u{0733}', '\u{0735}', '\u{0736}',
+    '\u{073A}', '\u{073D}', '\u{073F}', '\u{0740}', '\u{0741}', '\u{0743}', '\u{0745}', '\u{0747}', '\u{0749}', '\u{074A}',
+    '\u{07EB}', '\u{07EC}', '\u{07ED}', '\u{07EE}', '\u{07EF}', '\u{07F0}', '\u{07F1}', '\u{07F3}', '\u{0816}', '\u{0817}',
+    '\u{0818}', '\u{0819}', '\u{081B}', '\u{081C}', '\u{081D}', '\u{081E}', '\u{081F}', '\u{0820}', '\u{0821}', '\u{0822}',
+    '\u{0823}', '\u{0825}', '\u{0826}', '\u{0827}', '\u{0829}', '\u{082A}', '\u{082B}', '\u{082C}', '\u{082D}', '\u{0951}',
+    '\u{0953}', '\u{0954}', '\u{0F82}', '\u{0F83}', '\u{0F86}', '\u{0F87}', '\u{135D}', '\u{135E}', '\u{135F}', '\u{17DD}',
+    '\u{193A}', '\u{1A17}', '\u{1A75}', '\u{1A76}', '\u{1A77}', '\u{1A78}', '\u{1A79}', '\u{1A7A}', '\u{1A7B}', '\u{1A7C}',
+    '\u{1B6B}', '\u{1B6D}', '\u{1B6E}', '\u{1B6F}', '\u{1B70}', '\u{1B71}', '\u{1B72}', '\u{1B73}', '\u{1CD0}', '\u{1CD1}',
+    '\u{1CD2}', '\u{1CDA}', '\u{1CDB}', '\u{1CE0}', '\u{1DC0}', '\u{1DC1}', '\u{1DC3}', '\u{1DC4}', '\u{1DC5}', '\u{1DC6}',
+    '\u{1DC7}', '\u{1DC8}', '\u{1DC9}', '\u{1DCB}', '\u{1DCC}', '\u{1DD1}', '\u{1DD2}', '\u{1DD3}', '\u{1DD4}', '\u{1DD5}',
+    '\u{1DD6}', '\u{1DD7}', '\u{1DD8}', '\u{1DD9}', '\u{1DDA}', '\u{1DDB}', '\u{1DDC}', '\u{1DDD}', '\u{1DDE}', '\u{1DDF}',
+    '\u{1DE0}', '\u{1DE1}', '\u{1DE2}', '\u{1DE3}', '\u{1DE4}', '\u{1DE5}', '\u{1DE6}', '\u{1DFE}', '\u{20D0}', '\u{20D1}',
+    '\u{20D4}', '\u{20D5}', '\u{20D6}', '\u{20D7}', '\u{20DB}', '\u{20DC}', '\u{20E1}', '\u{20E7}', '\u{20E9}', '\u{20F0}',
+    '\u{2CEF}', '\u{2CF0}', '\u{2CF1}', '\u{2DE0}', '\u{2DE1}', '\u{2DE2}', '\u{2DE3}', '\u{2DE4}', '\u{2DE5}', '\u{2DE6}',
+    '\u{2DE7}', '\u{2DE8}', '\u{2DE9}', '\u{2DEA}', '\u{2DEB}', '\u{2DEC}', '\u{2DED}', '\u{2DEE}', '\u{2DEF}', '\u{2DF0}',
+    '\u{2DF1}', '\u{2DF2}', '\u{2DF3}', '\u{2DF4}', '\u{2DF5}', '\u{2DF6}', '\u{2DF7}', '\u{2DF8}', '\u{2DF9}', '\u{2DFA}',
+    '\u{2DFB}', '\u{2DFC}', '\u{2DFD}', '\u{2DFE}', '\u{2DFF}', '\u{A66F}', '\u{A67C}', '\u{A67D}', '\u{A6F0}', '\u{A6F1}',
+    '\u{A8E0}', '\u{A8E1}', '\u{A8E2}', '\u{A8E3}', '\u{A8E4}', '\u{A8E5}', '\u{A8E6}', '\u{A8E7}', '\u{A8E8}', '\u{A8E9}',
+    '\u{A8EA}', '\u{A8EB}', '\u{A8EC}', '\u{A8ED}', '\u{A8EE}', '\u{A8EF}', '\u{A8F0}', '\u{A8F1}', '\u{AAB0}', '\u{AAB2}',
+    '\u{AAB3}', '\u{AAB7}', '\u{AAB8}', '\u{AABE}', '\u{AABF}', '\u{AAC1}', '\u{FE20}', '\u{FE21}', '\u{FE22}', '\u{FE23}',
+    '\u{FE24}', '\u{FE25}', '\u{FE26}', '\u{10A0F}', '\u{10A38}', '\u{1D185}', '\u{1D186}', '\u{1D187}', '\u{1D188}', '\u{1D189}',
+    '\u{1D1AA}', '\u{1D1AB}', '\u{1D1AC}', '\u{1D1AD}', '\u{1D242}', '\u{1D243}', '\u{1D244}',
+];
+
+/// For tmux: each Kitty command of `seq` in a passthrough, and each image as a virtual placement (`U=1`),
+/// shown where the placeholder cells are instead of at the cursor.
+pub(crate) fn tmux_wrap_kitty(seq: &str) -> String {
+    let mut out = String::with_capacity(seq.len() + 64);
+    let mut rest = seq;
+    while let Some(start) = rest.find("\x1b_G") {
+        let Some(len) = rest[start..].find("\x1b\\") else { break };
+        let body = &rest[start + 3..start + len];
+        out.push_str(&rest[..start]);
+        out.push_str("\x1bPtmux;\x1b\x1b_G");
+        match body.strip_prefix("a=T,") {
+            Some(image) => {
+                out.push_str("a=T,U=1,");
+                out.push_str(image);
+            }
+            None => out.push_str(body),
+        }
+        out.push_str("\x1b\x1b\\\x1b\\");
+        rest = &rest[start + len + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Kitty commands as the terminal must get them: as they are, or wrapped for tmux.
+fn kitty_out(seq: &str) -> Cow<'_, str> {
+    if TMUX_KITTY.load(Ordering::Relaxed) {
+        Cow::Owned(tmux_wrap_kitty(seq))
+    } else {
+        Cow::Borrowed(seq)
+    }
+}
+
+/// Fill each rect with the placeholder cells of its image: the n-th rect shows image n, named by the colour
+/// of its cells. tmux draws them as any text, so the image follows its pane. The colour is one of the 255
+/// indexed ones, which tmux passes on unchanged: images past the 255th are not shown.
+pub(crate) fn stamp_kitty_placeholders(buf: &mut Buffer, rects: &[Rect]) {
+    for (slot, rect) in rects.iter().enumerate().take(255) {
+        for (dy, row) in KITTY_DIACRITICS.iter().enumerate().take(rect.height as usize) {
+            for (dx, col) in KITTY_DIACRITICS.iter().enumerate().take(rect.width as usize) {
+                if let Some(cell) = buf.cell_mut((rect.x + dx as u16, rect.y + dy as u16)) {
+                    cell.set_symbol(&format!("\u{10EEEE}{row}{col}"));
+                    cell.set_fg(Color::Indexed(slot as u8 + 1));
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn kitty_transmit_rgba_id(
     id: usize,
     rgba: &[u8],
@@ -2971,7 +3078,7 @@ impl Drop for TermGuard {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
         if EVER_EMITTED_KITTY.swap(false, Ordering::Relaxed) {
-            let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
+            let _ = write!(stdout, "{}", kitty_out("\x1b_Ga=d,d=A,q=2\x1b\\"));
             let _ = stdout.flush();
         }
         let _ = execute!(
@@ -7563,6 +7670,33 @@ impl App {
         false
     }
 
+    fn kitty_enabled(&self) -> bool {
+        !is_basic_terminal()
+            && (self.render_mode == RenderMode::Kitty
+                || (self.render_mode == RenderMode::Auto && self.kitty_supported))
+    }
+
+    /// Whether an image is drawn in `rect`: large enough, and not under the autocomplete popup.
+    fn kitty_rect_shown(&self, rect: Rect) -> bool {
+        rect.width >= 6
+            && rect.height >= 3
+            && !self.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, rect))
+    }
+
+    /// A fullscreen plot gives way to the autocomplete popup.
+    fn kitty_plots_suppressed(&self) -> bool {
+        matches!(self.mode, Mode::Fullscreen(_)) && self.hits.ac_popup.is_some()
+    }
+
+    /// The rects of the images of this frame, in the order the main loop numbers them.
+    fn kitty_slot_rects(&self) -> Vec<Rect> {
+        let plots = !self.kitty_plots_suppressed();
+        let plots = self.kitty_plots.iter().map(|kp| kp.rect).filter(|_| plots);
+        let media = self.kitty_media.iter().map(|(rect, _)| *rect);
+        let thumbs = self.kitty_media_thumbs.iter().map(|(rect, _)| *rect);
+        plots.chain(media).chain(thumbs).filter(|rect| self.kitty_rect_shown(*rect)).collect()
+    }
+
     fn use_kitty(&self) -> bool {
         !self.theme.no_color
             && !is_basic_terminal()
@@ -10988,7 +11122,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                 kitty_plot_cache.clear();
                 if EVER_EMITTED_KITTY.load(Ordering::Relaxed) {
                     let mut stdout = io::stdout();
-                    let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
+                    let _ = write!(stdout, "{}", kitty_out("\x1b_Ga=d,d=A,q=2\x1b\\"));
                     let _ = stdout.flush();
                 }
                 let _ = terminal.autoresize();
@@ -11013,13 +11147,15 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
             break;
         }
         if needs_draw {
-            terminal.draw(|f| app.draw(f))?;
-            let kitty_enabled = !is_basic_terminal()
-                && (app.render_mode == RenderMode::Kitty
-                    || (app.render_mode == RenderMode::Auto && app.kitty_supported));
+            terminal.draw(|f| {
+                app.draw(f);
+                if TMUX_KITTY.load(Ordering::Relaxed) && app.kitty_enabled() {
+                    stamp_kitty_placeholders(f.buffer_mut(), &app.kitty_slot_rects());
+                }
+            })?;
+            let kitty_enabled = app.kitty_enabled();
             if kitty_enabled || last_kitty_count > 0 {
-                let suppress_fullscreen_kitty =
-                    matches!(app.mode, Mode::Fullscreen(_)) && app.hits.ac_popup.is_some();
+                let suppress_fullscreen_kitty = app.kitty_plots_suppressed();
                 let frame_hash = if kitty_enabled {
                     compute_kitty_frame_hash(
                         &app.kitty_plots,
@@ -11051,10 +11187,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                     let mut img_id = 0usize;
                     if kitty_enabled {
                         for kp in &app.kitty_plots {
-                            if suppress_fullscreen_kitty || kp.rect.width < 6 || kp.rect.height < 3 {
-                                continue;
-                            }
-                            if app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, kp.rect)) {
+                            if suppress_fullscreen_kitty || !app.kitty_rect_shown(kp.rect) {
                                 continue;
                             }
                             img_id += 1;
@@ -11086,10 +11219,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                             }
                         }
                         if let Some((rect, ref png)) = app.kitty_media {
-                            if rect.width >= 6
-                                && rect.height >= 3
-                                && !app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, rect))
-                            {
+                            if app.kitty_rect_shown(rect) {
                                 img_id += 1;
                                 new_slot_hashes.push(0);
                                 kbuf.push_str(&format!("\x1b[{};{}H", rect.y + 1, rect.x + 1));
@@ -11102,10 +11232,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                             }
                         }
                         for (rect, png) in &app.kitty_media_thumbs {
-                            if rect.width < 6 || rect.height < 3 {
-                                continue;
-                            }
-                            if app.hits.ac_popup.map_or(false, |ac| rects_overlap(ac, *rect)) {
+                            if !app.kitty_rect_shown(*rect) {
                                 continue;
                             }
                             img_id += 1;
@@ -11142,7 +11269,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                     }
                     if !out.is_empty() {
                         let mut stdout = io::stdout();
-                        let _ = stdout.write_all(out.as_bytes());
+                        let _ = stdout.write_all(kitty_out(&out).as_bytes());
                         let _ = stdout.flush();
                     }
                     last_slot_hashes = new_slot_hashes;
@@ -11197,7 +11324,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                     kitty_plot_cache.clear();
                     if EVER_EMITTED_KITTY.load(Ordering::Relaxed) {
                         let mut stdout = io::stdout();
-                        let _ = write!(stdout, "\x1b_Ga=d,d=A,q=2\x1b\\");
+                        let _ = write!(stdout, "{}", kitty_out("\x1b_Ga=d,d=A,q=2\x1b\\"));
                         let _ = stdout.flush();
                     }
                     let _ = terminal.autoresize();
@@ -11521,6 +11648,32 @@ mod tests {
         assert!(seq_multi.starts_with("\x1b_Ga=T,f=32,o=z,i=1,s=50,v=40,c=5,r=2,q=2,C=1,m=1;"));
         assert!(seq_multi.contains("\x1b_Gm=0;"));
         assert!(seq_multi.ends_with("\x1b\\"));
+    }
+
+    #[test]
+    fn tmux_passthrough_wrapping_and_placeholder_cells() {
+        // Each command in its own passthrough with its ESCs doubled, an image as a virtual placement,
+        // what is not a Kitty command left as it is.
+        let seq = "\x1b[2;3H\x1b_Ga=T,i=1,c=4,r=2,q=2,C=1,m=1;AAAA\x1b\\\x1b_Gm=0;BBBB\x1b\\\x1b[?2026l";
+        assert_eq!(
+            tmux_wrap_kitty(seq),
+            "\x1b[2;3H\x1bPtmux;\x1b\x1b_Ga=T,U=1,i=1,c=4,r=2,q=2,C=1,m=1;AAAA\x1b\x1b\\\x1b\\\
+             \x1bPtmux;\x1b\x1b_Gm=0;BBBB\x1b\x1b\\\x1b\\\x1b[?2026l"
+        );
+        assert_eq!(
+            tmux_wrap_kitty("\x1b_Ga=d,d=A,q=2\x1b\\"),
+            "\x1bPtmux;\x1b\x1b_Ga=d,d=A,q=2\x1b\x1b\\\x1b\\"
+        );
+
+        // The second rect shows image 2: its cell on row 1, column 2 carries the marks of 1 and 2.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 12, 6));
+        stamp_kitty_placeholders(&mut buf, &[Rect::new(0, 0, 2, 2), Rect::new(4, 1, 3, 2)]);
+        let cell = buf.cell((6, 2)).unwrap();
+        assert_eq!(cell.symbol(), "\u{10EEEE}\u{030D}\u{030E}");
+        assert_eq!(cell.fg, Color::Indexed(2));
+        assert_eq!(buf.cell((0, 0)).unwrap().symbol(), "\u{10EEEE}\u{0305}\u{0305}");
+        assert_eq!(buf.cell((7, 2)).unwrap().symbol(), " ");
+        assert_eq!(buf.cell((6, 3)).unwrap().symbol(), " ");
     }
 
     #[test]
