@@ -974,6 +974,52 @@ pub fn wandb_has_media(r: &RemoteRef) -> bool {
     false
 }
 
+const WANDB_RUN_FIELDS: &str = "name displayName state tags createdAt config summaryMetrics history(samples: 2000)";
+const WANDB_STAMP_FIELDS: &str = "name displayName state historyLineCount heartbeatAt updatedAt";
+
+fn wandb_run_id(node: &Value) -> String {
+    node.get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| node.get("displayName").and_then(Value::as_str))
+        .unwrap_or("unnamed")
+        .to_string()
+}
+
+/// What a W&B run looks like without its history: it changes when the run logs, ends or is edited.
+fn wandb_run_stamp(node: &Value) -> String {
+    ["state", "historyLineCount", "heartbeatAt", "updatedAt"]
+        .iter()
+        .map(|k| node.get(*k).map(Value::to_string).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// The directory of a W&B run already pulled as `stamp` describes it. When media are asked for, a run
+/// pulled without them does not count.
+fn wandb_run_pulled(
+    out_dir: &Path,
+    project: &str,
+    run_id: &str,
+    key: Option<&MasterKey>,
+    stamp: &str,
+    include_media: bool,
+) -> Option<String> {
+    check_import_stamp(out_dir, project, run_id, key, &format!("{stamp}:media")).or_else(|| {
+        if include_media {
+            None
+        } else {
+            check_import_stamp(out_dir, project, run_id, key, stamp)
+        }
+    })
+}
+
+/// The server answered, and did not accept the query: a field it does not know, among other things.
+fn wandb_refused_query(e: &io::Error) -> bool {
+    let msg = e.to_string();
+    msg.starts_with("wandb API error") || msg.contains("returned error: 400")
+}
+
 /// Pull one or more runs from Weights & Biases into `out_dir`.
 pub fn pull_wandb(
     r: &RemoteRef,
@@ -1007,67 +1053,117 @@ pub fn pull_wandb_with_opts(
         auth_lines.push(format!("user = \"api:{}\"", escape_curl_val(k)));
     }
 
-    let (query, variables) = if let Some(ref run_name) = r.run_id {
-        (
-            "query($entity: String!, $project: String!, $run: String!) { \
-             project(name: $project, entityName: $entity) { \
-             run(name: $run) { name displayName state tags createdAt config summaryMetrics history(samples: 2000) } } }",
-            serde_json::json!({ "entity": r.entity, "project": r.project, "run": run_name }),
-        )
-    } else {
-        (
-            "query($entity: String!, $project: String!) { \
-             project(name: $project, entityName: $entity) { \
-             runs(first: 20) { edges { node { name displayName state tags createdAt config summaryMetrics history(samples: 2000) } } } } }",
-            serde_json::json!({ "entity": r.entity, "project": r.project }),
-        )
+    let url = format!("{base}/graphql");
+    let ask = |query: String, variables: Value| -> io::Result<Value> {
+        let req_body = serde_json::json!({ "query": query, "variables": variables }).to_string();
+        let resp = curl_json("POST", &url, &auth_lines, Some(&req_body)).map_err(|e| {
+            if api_key.is_none() {
+                io::Error::new(
+                    e.kind(),
+                    format!("{e} (hint: set WANDB_API_KEY or run `wandb login` for private runs)"),
+                )
+            } else {
+                e
+            }
+        })?;
+        if let Some(errs) = resp.get("errors").and_then(Value::as_array) {
+            if !errs.is_empty() {
+                let msg = errs[0]
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GraphQL error");
+                return Err(io::Error::new(io::ErrorKind::Other, format!("wandb API error: {msg}")));
+            }
+        }
+        Ok(resp)
     };
 
-    let req_body = serde_json::json!({ "query": query, "variables": variables }).to_string();
-    let url = format!("{base}/graphql");
-    let resp = curl_json("POST", &url, &auth_lines, Some(&req_body)).map_err(|e| {
-        if api_key.is_none() {
-            io::Error::new(
-                e.kind(),
-                format!("{e} (hint: set WANDB_API_KEY or run `wandb login` for private runs)"),
-            )
-        } else {
-            e
-        }
-    })?;
+    // First the runs without their history: what tells whether one changed since it was pulled.
+    let list = |fields: &str| match r.run_id {
+        Some(ref run_name) => ask(
+            format!(
+                "query($entity: String!, $project: String!, $run: String!) {{ \
+                 project(name: $project, entityName: $entity) {{ run(name: $run) {{ {fields} }} }} }}"
+            ),
+            serde_json::json!({ "entity": r.entity, "project": r.project, "run": run_name }),
+        ),
+        None => ask(
+            format!(
+                "query($entity: String!, $project: String!) {{ \
+                 project(name: $project, entityName: $entity) {{ \
+                 runs(first: 20) {{ edges {{ node {{ {fields} }} }} }} }} }}"
+            ),
+            serde_json::json!({ "entity": r.entity, "project": r.project }),
+        ),
+    };
+    // A server that refuses these fields still lists its runs by name: every run is then pulled, as before.
+    let (listed, stamped) = match list(WANDB_STAMP_FIELDS) {
+        Ok(listed) => (listed, true),
+        Err(e) if wandb_refused_query(&e) => (list("name displayName")?, false),
+        Err(e) => return Err(e),
+    };
 
-    if let Some(errs) = resp.get("errors").and_then(Value::as_array) {
-        if !errs.is_empty() {
-            let msg = errs[0]
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("GraphQL error");
-            return Err(io::Error::new(io::ErrorKind::Other, format!("wandb API error: {msg}")));
-        }
-    }
-
-    let project_node = resp.pointer("/data/project").ok_or_else(|| {
+    let project_node = listed.pointer("/data/project").ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!("wandb project {}/{} not found", r.entity, r.project),
         )
     })?;
 
-    let mut run_nodes: Vec<&Value> = Vec::new();
+    let mut listed_nodes: Vec<&Value> = Vec::new();
     if r.run_id.is_some() {
         if let Some(node) = project_node.get("run").filter(|v| !v.is_null()) {
-            run_nodes.push(node);
+            listed_nodes.push(node);
         }
     } else if let Some(edges) = project_node.pointer("/runs/edges").and_then(Value::as_array) {
         for edge in edges {
             if let Some(node) = edge.get("node").filter(|v| !v.is_null()) {
-                run_nodes.push(node);
+                listed_nodes.push(node);
             }
         }
     }
 
-    if run_nodes.is_empty() {
+    if listed_nodes.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no matching wandb runs found"));
+    }
+
+    // A run pulled as it is now is left alone: its history is not asked for, its shard not written again.
+    let project_name = format!("wandb/{}/{}", r.entity, r.project);
+    let mut imported = Vec::with_capacity(listed_nodes.len());
+    let mut changed: Vec<(String, String)> = Vec::new();
+    for node in listed_nodes {
+        let run_id = wandb_run_id(node);
+        let stamp = wandb_run_stamp(node);
+        let pulled = stamped
+            .then(|| wandb_run_pulled(out_dir, &project_name, &run_id, key.as_ref(), &stamp, include_media))
+            .flatten();
+        match pulled {
+            Some(dir) => imported.push(dir),
+            None => changed.push((run_id, stamp)),
+        }
+    }
+    if changed.is_empty() {
+        return Ok(imported);
+    }
+
+    // Then the runs that changed, with their history, in one request: run `i` under the alias `r{i}`.
+    let mut defs = String::from("$entity: String!, $project: String!");
+    let mut fields = String::new();
+    let mut variables = serde_json::json!({ "entity": r.entity, "project": r.project });
+    for (i, (run_id, _)) in changed.iter().enumerate() {
+        defs.push_str(&format!(", $r{i}: String!"));
+        fields.push_str(&format!(" r{i}: run(name: $r{i}) {{ {WANDB_RUN_FIELDS} }}"));
+        variables[format!("r{i}")] = Value::String(run_id.clone());
+    }
+    let resp = ask(
+        format!("query({defs}) {{ project(name: $project, entityName: $entity) {{{fields} }} }}"),
+        variables,
+    )?;
+    let mut run_nodes: Vec<(&Value, String)> = Vec::new();
+    for (i, (_, stamp)) in changed.into_iter().enumerate() {
+        if let Some(node) = resp.pointer(&format!("/data/project/r{i}")).filter(|v| !v.is_null()) {
+            run_nodes.push((node, stamp));
+        }
     }
 
     let mut cached_media: std::collections::BTreeSet<(String, u64, String)> =
@@ -1094,16 +1190,8 @@ pub fn pull_wandb_with_opts(
         }
     }
 
-    let project_name = format!("wandb/{}/{}", r.entity, r.project);
-    let mut imported = Vec::with_capacity(run_nodes.len());
-    for node in run_nodes {
-        let run_id = node
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| node.get("displayName").and_then(Value::as_str))
-            .unwrap_or("unnamed")
-            .to_string();
+    for (node, stamp) in run_nodes {
+        let run_id = wandb_run_id(node);
         let state = map_lifecycle(node.get("state").and_then(Value::as_str).unwrap_or("finished"));
         let tags: Vec<String> = node
             .get("tags")
@@ -1159,6 +1247,7 @@ pub fn pull_wandb_with_opts(
 
         let mut media_items: Vec<(u64, String, String, Vec<u8>)> =
             cached_media_items.remove(&run_id).unwrap_or_default();
+        let (media_had, mut media_wanted) = (media_items.len(), 0);
         if include_media && !media_refs.is_empty() {
             if media_refs.len() > 16 {
                 let start = media_refs.len() - 16;
@@ -1171,6 +1260,7 @@ pub fn pull_wandb_with_opts(
                 })
                 .collect();
             if !pending_refs.is_empty() {
+                media_wanted = pending_refs.len();
                 let names: Vec<String> = pending_refs.iter().map(|(_, _, p)| p.clone()).collect();
                 let fquery = "query($entity: String!, $project: String!, $run: String!, $names: [String!]) { \
                     project(name: $project, entityName: $entity) { \
@@ -1204,6 +1294,8 @@ pub fn pull_wandb_with_opts(
             }
         }
 
+        // A media file that did not come leaves the run to be pulled again when media are asked for.
+        let with_media = include_media && media_items.len() - media_had == media_wanted;
         let created_ms = node.get("createdAt").and_then(parse_timestamp_ms);
         let dir_name = write_imported_run(
             out_dir,
@@ -1218,6 +1310,7 @@ pub fn pull_wandb_with_opts(
             key.clone(),
             created_ms,
         )?;
+        write_import_stamp(out_dir, &dir_name, &if with_media { format!("{stamp}:media") } else { stamp });
         imported.push(dir_name);
     }
     Ok(imported)
@@ -2800,6 +2893,104 @@ machine api.wandb.ai
         assert_eq!(tb1, tb2);
         assert_eq!(tb1, tb3);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wandb_pull_leaves_alone_the_runs_that_did_not_change() {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+
+        // A stand-in for the W&B API with one run of `rows` history rows. It keeps the queries it gets.
+        let rows = Arc::new(Mutex::new(2u64));
+        let old_server = Arc::new(Mutex::new(false));
+        let queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (rows_bg, queries_bg, old_bg) = (Arc::clone(&rows), Arc::clone(&queries), Arc::clone(&old_server));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let (mut req, mut buf) = (Vec::new(), [0u8; 4096]);
+                let body = loop {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break String::new();
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req);
+                    let Some(head) = text.find("\r\n\r\n") else { continue };
+                    let len = text[..head]
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                        .unwrap_or(0usize);
+                    if req.len() >= head + 4 + len {
+                        break text[head + 4..].to_string();
+                    }
+                };
+                let n = *rows_bg.lock().unwrap();
+                let run = if body.contains("history(samples") {
+                    let history: Vec<String> =
+                        (0..n).map(|i| format!("{{\"_step\": {i}, \"train/loss\": {}}}", 2.0 - i as f64 * 0.5)).collect();
+                    serde_json::json!({ "name": "abc", "state": "running", "tags": [], "config": "{}", "summaryMetrics": "{}", "history": history })
+                } else {
+                    serde_json::json!({ "name": "abc", "state": "running", "historyLineCount": n, "heartbeatAt": "2026-01-01T00:00:00" })
+                };
+                let project = if body.contains("r0: run") {
+                    serde_json::json!({ "r0": run })
+                } else {
+                    serde_json::json!({ "runs": { "edges": [{ "node": run }] } })
+                };
+                let refused = *old_bg.lock().unwrap() && body.contains("historyLineCount");
+                queries_bg.lock().unwrap().push(body);
+                let out = if refused {
+                    serde_json::json!({ "errors": [{ "message": "Cannot query field \"historyLineCount\" on type \"Run\"." }] })
+                } else {
+                    serde_json::json!({ "data": { "project": project } })
+                }
+                .to_string();
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+            }
+        });
+        env::set_var("WANDB_BASE_URL", format!("http://127.0.0.1:{port}"));
+
+        let out_dir = env::temp_dir().join(format!("tinytrack-wandb-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out_dir);
+        let remote = parse_remote_spec("ent/proj").unwrap();
+        let asked = || queries.lock().unwrap().len();
+        let points = |run_dir: &String| {
+            let mut store = crate::reader::Store::new(out_dir.clone(), None);
+            store.refresh().unwrap();
+            store.query_series(std::slice::from_ref(run_dir), "train/loss", 100, 0.0, false)[run_dir].len()
+        };
+
+        // First pull: the list, then the history of the one run.
+        let first = pull_wandb_with_opts(&remote, &out_dir, None, false).unwrap();
+        assert_eq!((asked(), points(&first[0])), (2, 2));
+
+        // Nothing changed: the list alone, and the same run directory back.
+        assert_eq!(pull_wandb_with_opts(&remote, &out_dir, None, false).unwrap(), first);
+        assert_eq!(asked(), 3);
+
+        // One more row: the history is asked for again.
+        *rows.lock().unwrap() = 3;
+        assert_eq!(pull_wandb_with_opts(&remote, &out_dir, None, false).unwrap(), first);
+        assert_eq!((asked(), points(&first[0])), (5, 3));
+
+        // Media asked for: a run pulled without them is pulled once more, then left alone with or without them.
+        pull_wandb_with_opts(&remote, &out_dir, None, true).unwrap();
+        assert_eq!(asked(), 7);
+        pull_wandb_with_opts(&remote, &out_dir, None, true).unwrap();
+        pull_wandb_with_opts(&remote, &out_dir, None, false).unwrap();
+        assert_eq!(asked(), 9);
+
+        // A server that does not know the fields of the list: the runs are listed by name and pulled each time.
+        *old_server.lock().unwrap() = true;
+        for asked_after in [12, 15] {
+            assert_eq!(pull_wandb_with_opts(&remote, &out_dir, None, false).unwrap(), first);
+            assert_eq!((asked(), points(&first[0])), (asked_after, 3));
+        }
+
+        let _ = fs::remove_dir_all(&out_dir);
     }
 
     #[test]
