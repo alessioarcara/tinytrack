@@ -70,7 +70,7 @@ Also works with `--wandb <entity/project>`, `--swanlab <user/project>`, or `--te
 | `/yrange <min> <max\|auto>` | Slice Y-axis bounds (alias `/ylim`; `auto`/`reset` clears) |
 | `/rename <title>` | Visually rename the focused plot pane (hotkey: `n`) |
 | `/preempted` | Toggle discarded preemption tails |
-| `/ssh <spec>` | Live remote SSH sync with in-TUI password / OTP / Duo 2FA push (`ControlPersist=12h`; `/ssh host` defaults to `.`; keys stay local) |
+| `/ssh <spec>` | Live remote SSH sync with in-TUI password / OTP / Duo 2FA push (`ControlPersist=12h`; `/ssh host` defaults to `.`; keys stay local; TensorBoard `.tfevents` logs up to four directories down show as runs) |
 | `/rate <secs\|off>` | Adjust live sync/refresh interval (alias `/sync`; e.g. `10`, `30s`, `2m`, or `off`) |
 | `/fold` / `/unfold [section\|all]` | Fold or unfold metric subsections in the Plot Grid (hotkey: `z` / `Z`) |
 | `/wandb <entity/project[/run] \| url>` | 2-phase W&B import (fast scalars first, background media with confirmation modal / `Never ask again`) |
