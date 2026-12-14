@@ -9,8 +9,8 @@ use crate::import::{
 };
 use crate::reader::{MediaItem, Point, RunInfo, Store};
 use crate::server::{
-    ssh_master_alive, ssh_remote_has_media, start_ssh_master_pty, try_ssh_master_noninteractive,
-    SourceManager, SshPtyAuth,
+    ssh_list_run_dirs, ssh_master_alive, ssh_remote_has_media, ssh_spec_has_no_dir,
+    start_ssh_master_pty, try_ssh_master_noninteractive, RunDir, SourceManager, SshPtyAuth,
 };
 use crate::theme::{
     builtin_palettes, create_keybindings_template, create_theme_template, get_theme,
@@ -2864,6 +2864,14 @@ fn render_rgba_plot(
     (px_w, px_h, pixels)
 }
 
+/// The remote directories shown in the picker: those whose path contains `query`, newest first.
+fn ssh_dirs_view<'a>(dirs: &'a [RunDir], query: &str) -> Vec<&'a RunDir> {
+    let query = query.to_lowercase();
+    let mut view: Vec<&RunDir> = dirs.iter().filter(|d| d.dir.to_lowercase().contains(&query)).collect();
+    view.sort_by(|a, b| b.modified_s.cmp(&a.modified_s));
+    view
+}
+
 fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.x < b.x.saturating_add(b.width)
         && b.x < a.x.saturating_add(a.width)
@@ -3098,6 +3106,7 @@ enum Mode {
     Media,
     ThemePicker { themes: Vec<Theme>, idx: usize, prev: String },
     Info { title: String, lines: Vec<String> },
+    SshDirs { spec: String, dirs: Vec<RunDir>, idx: usize, query: String },
     ErrorModal { scroll: usize },
     MediaPrompt,
     SshAuth,
@@ -3285,6 +3294,7 @@ struct App {
     pending_launch: Option<TuiLaunchOpts>,
     ssh_auth: Option<SshAuthModal>,
     ssh_probe_rx: Option<Receiver<(String, String, Result<bool, String>)>>,
+    ssh_dirs_rx: Option<Receiver<(String, Vec<RunDir>)>>,
     ssh_connect_error: Option<String>,
     available_update: Option<String>,
     update_check_rx: Option<Receiver<Option<String>>>,
@@ -3464,6 +3474,7 @@ impl App {
             pending_launch: None,
             ssh_auth: None,
             ssh_probe_rx: None,
+            ssh_dirs_rx: None,
             ssh_connect_error: None,
             available_update: None,
             update_check_rx: None,
@@ -4071,6 +4082,21 @@ impl App {
             self.set_toast(format!("ssh auth failed: {e}"), true);
             return;
         }
+        if ssh_spec_has_no_dir(&spec, &dir) {
+            // No directory given: look for the ones that hold runs and let the user choose.
+            let (tx, rx) = mpsc::channel();
+            self.pulling_label = Some(format!("Looking for runs on {spec}..."));
+            self.ssh_dirs_rx = Some(rx);
+            thread::spawn(move || {
+                let dirs = ssh_list_run_dirs(&spec, &dir);
+                let _ = tx.send((spec, dirs));
+            });
+            return;
+        }
+        self.open_ssh_dir(spec, dir);
+    }
+
+    fn open_ssh_dir(&mut self, spec: String, dir: String) {
         if let Some(inc) = self.config.sync_media {
             self.complete_ssh_switch(spec, dir, inc);
             return;
@@ -4228,6 +4254,18 @@ impl App {
                         self.ssh_connect_error = Some(msg);
                         self.mode = Mode::ErrorModal { scroll: 0 };
                     }
+                }
+                dirty = true;
+            }
+        }
+        if let Some(rx) = &self.ssh_dirs_rx {
+            if let Ok((spec, dirs)) = rx.try_recv() {
+                self.ssh_dirs_rx = None;
+                self.pulling_label = None;
+                if dirs.is_empty() {
+                    self.open_ssh_dir(spec, String::new());
+                } else {
+                    self.mode = Mode::SshDirs { spec, dirs, idx: 0, query: String::new() };
                 }
                 dirty = true;
             }
@@ -6594,12 +6632,51 @@ impl App {
         }
     }
 
+    /// Keys of the remote directory picker: every printable key goes to the search, so no global hotkey applies.
+    fn handle_ssh_dirs_key(&mut self, key: KeyEvent) {
+        let Mode::SshDirs { spec, dirs, mut idx, mut query } = self.mode.clone() else { return };
+        let back = if self.runs.is_empty() { Mode::Home } else { Mode::Workspace };
+        let last = ssh_dirs_view(&dirs, &query).len().saturating_sub(1);
+        match key.code {
+            KeyCode::Enter => {
+                let chosen = ssh_dirs_view(&dirs, &query).get(idx).map(|d| d.dir.clone());
+                self.mode = back;
+                if let Some(dir) = chosen {
+                    self.open_ssh_dir(spec, dir);
+                }
+                return;
+            }
+            KeyCode::Esc => {
+                self.mode = back;
+                return;
+            }
+            KeyCode::Up => idx = idx.saturating_sub(1),
+            KeyCode::Down => idx = (idx + 1).min(last),
+            KeyCode::Home => idx = 0,
+            KeyCode::End => idx = last,
+            KeyCode::Backspace => {
+                query.pop();
+                idx = 0;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                query.push(c);
+                idx = 0;
+            }
+            _ => {}
+        }
+        self.mode = Mode::SshDirs { spec, dirs, idx, query };
+    }
+
     fn handle_key(&mut self, key: KeyEvent) -> bool {
         if key.kind != KeyEventKind::Press { return false; }
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q'))
         {
             return true;
+        }
+        if matches!(self.mode, Mode::SshDirs { .. }) {
+            self.handle_ssh_dirs_key(key);
+            return false;
         }
         if self.mode == Mode::SshAuth {
             let is_failed = self.ssh_auth.as_ref().map_or(false, |m| m.failed.is_some());
@@ -7461,6 +7538,7 @@ impl App {
                     self.mode = Mode::Workspace;
                 }
             }
+            Mode::SshDirs { .. } => {}
             Mode::ErrorModal { scroll } => match key.code {
                 KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('q') | KeyCode::Enter => {
                     self.ssh_connect_error = None;
@@ -7576,6 +7654,7 @@ impl App {
                     | Mode::RunDetail { .. }
                     | Mode::ThemePicker { .. }
                     | Mode::Info { .. }
+                    | Mode::SshDirs { .. }
                     | Mode::Diff { .. }
                     | Mode::Media
             )
@@ -7682,6 +7761,11 @@ impl App {
                     self.draw_theme_picker(f, body_area, &themes, idx);
                 }
                 Mode::Info { title, lines } => self.draw_info(f, body_area, &title, &lines),
+                Mode::SshDirs { spec, dirs, idx, query } => {
+                    let underlay = if self.runs.is_empty() { Mode::Home } else { Mode::Workspace };
+                    self.draw_backdrop_underlay(f, body_area, underlay);
+                    self.draw_ssh_dirs(f, body_area, &spec, &dirs, idx, &query);
+                }
                 Mode::ErrorModal { scroll } => {
                     let underlay = if self.runs.is_empty() { Mode::Home } else { Mode::Workspace };
                     self.draw_backdrop_underlay(f, body_area, underlay);
@@ -10437,6 +10521,77 @@ impl App {
         f.render_widget(Paragraph::new(text).block(block), area);
     }
 
+    fn draw_ssh_dirs(&self, f: &mut Frame, area: Rect, spec: &str, dirs: &[RunDir], idx: usize, query: &str) {
+        let view = ssh_dirs_view(dirs, query);
+        let box_w = (area.width as usize * 80 / 100).max(48).min(area.width as usize) as u16;
+        let box_h = (dirs.len() + 6).clamp(9, (area.height as usize).max(9)).min(area.height as usize) as u16;
+        let card = Rect {
+            x: area.x + area.width.saturating_sub(box_w) / 2,
+            y: area.y + area.height.saturating_sub(box_h) / 2,
+            width: box_w,
+            height: box_h,
+        };
+        f.render_widget(Clear, card);
+        let block = Block::default()
+            .title(Span::styled(
+                format!(" Runs on {} ({}/{})  ↑↓ choose  Enter open  Esc cancel ", truncate(spec, 28), view.len(), dirs.len()),
+                Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(self.theme.accent))
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(self.theme.surface_focus_bg));
+        let inner = block.inner(card);
+        f.render_widget(block, card);
+        let parts = RLayout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(2), Constraint::Min(1)])
+            .split(inner);
+
+        let muted = Style::default().fg(self.theme.muted);
+        let search = if query.is_empty() {
+            Span::styled("type to search", muted)
+        } else {
+            Span::styled(query.to_string(), Style::default().fg(self.theme.fg))
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![Span::styled("› ", Style::default().fg(self.theme.accent)), search])),
+            parts[0],
+        );
+
+        let vis_h = (parts[1].height as usize).max(1);
+        let name_w = (parts[1].width as usize).saturating_sub(34).max(8);
+        let items: Vec<ListItem> = view
+            .iter()
+            .enumerate()
+            .skip(idx.saturating_sub(vis_h - 1))
+            .take(vis_h)
+            .map(|(i, d)| {
+                let sel = i == idx;
+                let name_st = if sel {
+                    Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(self.theme.fg)
+                };
+                let badge = match (d.native, d.tensorboard) {
+                    (true, true) => "[tt+tb]",
+                    (false, true) => "[tb]",
+                    _ => "[tt]",
+                };
+                let age = if d.modified_s > 0 { fmt_age(d.modified_s * 1000) } else { String::new() };
+                let item = ListItem::new(Line::from(vec![
+                    Span::styled(if sel { "▎ " } else { "  " }, Style::default().fg(self.theme.accent)),
+                    Span::styled(format!("{badge:<8}"), Style::default().fg(self.theme.accent)),
+                    Span::styled(format!("{:<name_w$}", truncate(&d.dir, name_w)), name_st),
+                    Span::styled(format!("  {:>3} run{:<1}  {age:>8}", d.runs, if d.runs == 1 { "" } else { "s" }), muted),
+                ]));
+                if sel { item.style(Style::default().bg(self.theme.row_hi_bg)) } else { item }
+            })
+            .collect();
+        f.render_widget(List::new(items), parts[1]);
+    }
+
     fn draw_help(&mut self, f: &mut Frame, area: Rect) {
         let allowed = allowed_commands(self.cmd_context());
         let is_unlocked = |cmd: &str| allowed.iter().any(|(c, _)| *c == cmd);
@@ -10892,7 +11047,7 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
                 .as_ref()
                 .map(|d| d.display().to_string())
                 .unwrap_or_default();
-            if ssh_master_alive(&spec, &dir_str).unwrap_or(false) {
+            if ssh_master_alive(&spec, &dir_str).unwrap_or(false) && !ssh_spec_has_no_dir(&spec, &dir_str) {
                 SourceManager::new_ssh(spec, dir_str, key.clone(), effective_sync)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
             } else {
@@ -12431,6 +12586,47 @@ mod tests {
         sort_runs_newest_first(&mut runs);
         let ids_after: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids_after, vec!["new-run", "mid-run", "old-run"]);
+    }
+
+    #[test]
+    fn ssh_dirs_view_filters_by_path_and_puts_the_newest_first() {
+        let dir = |dir: &str, modified_s| RunDir { dir: dir.into(), runs: 1, native: true, tensorboard: false, modified_s };
+        let dirs = [dir("a/runs", 10), dir("b/Kiwi/runs", 30), dir("c/kiwi/tb", 20)];
+        let names = |query: &str| -> Vec<&str> {
+            ssh_dirs_view(&dirs, query).iter().map(|d| d.dir.as_str()).collect()
+        };
+
+        assert_eq!(names(""), ["b/Kiwi/runs", "c/kiwi/tb", "a/runs"]);
+        assert_eq!(names("kiwi"), ["b/Kiwi/runs", "c/kiwi/tb"]);
+        assert!(names("nothing").is_empty());
+    }
+
+    #[test]
+    fn ssh_dir_picker_takes_hotkey_letters_as_search_and_opens_after_listing() {
+        let dir = env::temp_dir().join(format!("tt-tui-ssh-dirs-{}", std::process::id()));
+        let mut app = App::new(SourceManager::new_local(dir, None, 3), None, UserConfig::default());
+        let found = |dir: &str, modified_s| RunDir { dir: dir.into(), runs: 1, native: true, tensorboard: false, modified_s };
+        let press = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+
+        // The listing of a host given without a directory opens the picker, newest first.
+        let (tx, rx) = mpsc::channel();
+        app.ssh_dirs_rx = Some(rx);
+        tx.send(("host".to_string(), vec![found("a/quiet", 10), found("b/runs", 20)])).unwrap();
+        assert!(app.poll_background());
+        assert!(matches!(&app.mode, Mode::SshDirs { idx: 0, .. }));
+
+        // q quits, m toggles the mouse and / opens the command bar elsewhere: here they are typed.
+        for c in ['q', 'm', '/'] {
+            assert!(!press(&mut app, KeyCode::Char(c)));
+        }
+        assert!(matches!(&app.mode, Mode::SshDirs { query, .. } if query == "qm/"));
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Down);
+        assert!(matches!(&app.mode, Mode::SshDirs { query, idx: 0, .. } if query == "q"));
+
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Home));
     }
 
     #[test]
