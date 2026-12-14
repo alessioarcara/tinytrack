@@ -1040,6 +1040,26 @@ pub fn ssh_remote_has_media(ssh_spec: &str, default_dir: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// rsync filters that copy only what a run is made of (`docs/storage-format.md`), one level under the
+/// remote directory: anything else there (a home directory, datasets, checkpoints) is never listed past
+/// its first level, nor copied.
+fn sync_filters(include_media: bool) -> Vec<&'static str> {
+    let mut filters = vec!["--prune-empty-dirs"];
+    if !include_media {
+        filters.push("--exclude=media/");
+    }
+    filters.extend([
+        "--include=/*/",
+        "--include=/*/meta.enc",
+        "--include=/*/summary.enc",
+        "--include=/*/events/***",
+        "--include=/*/sys/***",
+        "--include=/*/media/***",
+        "--exclude=*",
+    ]);
+    filters
+}
+
 fn sync_loop(
     target: SshTarget,
     cache_dir: PathBuf,
@@ -1060,9 +1080,7 @@ fn sync_loop(
 
         let mut cmd = Command::new("rsync");
         cmd.args(["-az", "--append", "--partial", "--timeout=25", "-e", &ssh_transport]);
-        if !include_media.load(Ordering::Relaxed) {
-            cmd.arg("--exclude=media/");
-        }
+        cmd.args(sync_filters(include_media.load(Ordering::Relaxed)));
         let res = cmd
             .arg("--")
             .arg(&remote_src)
@@ -1160,6 +1178,48 @@ mod tests {
         assert_eq!(parse_ssh_spec("alice@gpu-01", "").unwrap().remote_dir, ".");
         assert!(parse_ssh_spec("ssh -i 'unterminated", "/runs").is_err());
         assert!(parse_ssh_spec("ssh -J bastion alice@gpu-01 extra_cmd", "/runs").is_err());
+    }
+
+    #[test]
+    fn sync_copies_runs_and_nothing_else() {
+        let base = std::env::temp_dir().join(format!("tinytrack-sync-filters-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let files = [
+            "run-a/meta.enc",
+            "run-a/summary.enc",
+            "run-a/events/r0000_a0001.bin",
+            "run-a/sys/node01_a0001.bin",
+            "run-a/media/0001000_a8f3c1.enc",
+            "run-a/checkpoints/last.ckpt",
+            "datasets/images/0001.png",
+            "notes.txt",
+        ];
+        for f in files {
+            fs::create_dir_all(src.join(f).parent().unwrap()).unwrap();
+            fs::write(src.join(f), b"x").unwrap();
+        }
+        fs::create_dir_all(&dst).unwrap();
+        let copied = |include_media: bool| {
+            let out = dst.join(if include_media { "with" } else { "without" });
+            let status = Command::new("rsync")
+                .arg("-a")
+                .args(sync_filters(include_media))
+                .arg(format!("{}/", src.display()))
+                .arg(format!("{}/", out.display()))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let mut found: Vec<&str> = files.iter().copied().filter(|f| out.join(f).is_file()).collect();
+            if out.join("datasets").exists() {
+                found.push("datasets/");
+            }
+            found
+        };
+
+        assert_eq!(copied(true), files[..5].to_vec());
+        assert_eq!(copied(false), files[..4].to_vec());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
