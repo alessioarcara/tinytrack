@@ -75,7 +75,7 @@ Also works with `--wandb <entity/project>`, `--swanlab <user/project>`, or `--te
 | `/fold` / `/unfold [section\|all]` | Fold or unfold metric subsections in the Plot Grid (hotkey: `z` / `Z`) |
 | `/wandb <entity/project[/run] \| url>` | 2-phase W&B import (fast scalars first, background media with confirmation modal / `Never ask again`) |
 | `/swanlab <user/project[/exp] \| url>` | Pull SwanLab runs into isolated cache and refresh live |
-| `/tensorboard <logdir\|file>` | Convert TensorBoard `.tfevents` scalars & images (alias `/tb`) |
+| `/tensorboard <logdir\|file>` | Convert TensorBoard `.tfevents` scalars & images (alias `/tb`); the logdir is read again at each refresh, so a training that is still writing shows its new points |
 | `/theme [name]` | Scrollable live-preview Theme Picker (36 built-in + custom `.toml`/`.json` themes) |
 | `/palette [name]` | Live-preview plot line palette override (9 presets or any theme name) |
 | `/linewidth [val\|reset]` | Scale plot line thickness live (`0.4`–`3.0`, default `1.0`; alias `/lw`) |
