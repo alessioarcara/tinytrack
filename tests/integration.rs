@@ -334,3 +334,62 @@ fn lttb_downsampling_and_ema_smoothing() {
     let tail_val = sm_pts.last().unwrap().value;
     assert!((tail_val - 5.0).abs() < 1.0, "expected EMA near 5.0, got {tail_val}");
 }
+
+fn write_shard(root: &PathBuf, key: Option<MasterKey>, steps: u64, scale: f64) -> String {
+    let writer = RunWriter::open(make_cfg(root, "proj", "reimport", "r0000", key, true)).expect("open writer");
+    for step in 0..steps {
+        writer.log_scalars(step, vec![("train/loss".to_string(), step as f64 * scale)]);
+    }
+    writer.finish(LifecycleState::Finished);
+    writer.run_dir_name().to_string()
+}
+
+fn verify_replaced_shard(key: Option<MasterKey>, label: &str) {
+    let tmp = TempDir::new(label);
+    let run_dir = write_shard(&tmp.0, key.clone(), 10, 1.0);
+    let shard = tmp.0.join(&run_dir).join("events/r0000_a0001.bin");
+    let loss = |store: &Store| {
+        store.query_series(std::slice::from_ref(&run_dir), "train/loss", 1000, 0.0, false)[&run_dir].clone()
+    };
+
+    let mut store = Store::new(tmp.0.clone(), key.clone());
+    store.refresh().expect("refresh 1");
+    assert_eq!(loss(&store).len(), 10);
+
+    // A re-import: the shard deleted and written again under the same name, longer than what was read.
+    fs::remove_file(&shard).expect("remove shard");
+    write_shard(&tmp.0, key.clone(), 30, 2.0);
+    assert!(shard.is_file());
+    store.refresh().expect("refresh 2");
+    let pts = loss(&store);
+    assert_eq!(pts.len(), 30);
+    assert_eq!(pts[29].step, 29);
+    assert!((pts[29].value - 58.0).abs() < 1e-9);
+
+    // Written again shorter than what was read.
+    fs::remove_file(&shard).expect("remove shard");
+    write_shard(&tmp.0, key.clone(), 4, 3.0);
+    store.refresh().expect("refresh 3");
+    let pts = loss(&store);
+    assert_eq!(pts.len(), 4);
+    assert!((pts[3].value - 9.0).abs() < 1e-9);
+
+    // Deleted and not written again: its points go with it.
+    fs::remove_file(&shard).expect("remove shard");
+    store.refresh().expect("refresh 4");
+    assert!(loss(&store).is_empty());
+
+    // The same when the whole `events` directory goes.
+    write_shard(&tmp.0, key.clone(), 4, 3.0);
+    store.refresh().expect("refresh 5");
+    assert_eq!(loss(&store).len(), 4);
+    fs::remove_dir_all(shard.parent().unwrap()).expect("remove events");
+    store.refresh().expect("refresh 6");
+    assert!(loss(&store).is_empty());
+}
+
+#[test]
+fn replaced_shard_is_read_from_its_start_and_removed_one_drops_its_points() {
+    verify_replaced_shard(Some(MasterKey::random()), "replaced_enc");
+    verify_replaced_shard(None, "replaced_plain");
+}
