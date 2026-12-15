@@ -1,13 +1,13 @@
 use crate::crypto::{
     crc32, encrypt_frame, hex_encode, plain_run_dir, random_salt, seal_blob, MasterKey,
-    FLAG_ENCRYPTED, MAGIC,
+    FLAG_ENCRYPTED, HEADER_LEN, MAGIC,
 };
 use crate::format::{LifecycleState, Record, RunMeta};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -111,12 +111,7 @@ impl RunWriter {
         if !self.is_owner() {
             return Ok(());
         }
-        let hash = blake3::hash(&data);
-        let rel_path = format!("{step:07}_{}.enc", hex_encode(&hash.as_bytes()[..4]));
-        let media_path = self.run_dir.join("media").join(&rel_path);
-        if !media_path.exists() {
-            atomic_write(&media_path, &seal_blob(self.key.as_ref(), &data)?)?;
-        }
+        let rel_path = store_media(&self.run_dir, self.key.as_ref(), step, &data)?;
         self.send(Cmd::MediaRef { step, wall_ms: now_ms(), name, mime, rel_path });
         Ok(())
     }
@@ -184,17 +179,32 @@ impl Drop for RunWriter {
     }
 }
 
-struct FrameWriter {
+/// Writes a media blob under the name its step and content give it, and returns that name: the same blob
+/// is written once.
+pub(crate) fn store_media(run_dir: &Path, key: Option<&MasterKey>, step: u64, data: &[u8]) -> io::Result<String> {
+    let hash = blake3::hash(data);
+    let rel_path = format!("{step:07}_{}.enc", hex_encode(&hash.as_bytes()[..4]));
+    let media_path = run_dir.join("media").join(&rel_path);
+    if !media_path.exists() {
+        fs::create_dir_all(run_dir.join("media"))?;
+        atomic_write(&media_path, &seal_blob(key, data)?)?;
+    }
+    Ok(rel_path)
+}
+
+pub(crate) struct FrameWriter {
     out: BufWriter<File>,
-    salt: [u8; 24],
+    pub(crate) salt: [u8; 24],
     file_key: Option<[u8; 32]>,
-    seq: u64,
+    pub(crate) seq: u64,
+    /// The length of the shard once what was written is flushed.
+    pub(crate) len: u64,
     metrics: HashMap<String, u32>,
     next_metric_id: u32,
 }
 
 impl FrameWriter {
-    fn new(file: File, key: Option<&MasterKey>) -> io::Result<Self> {
+    pub(crate) fn new(file: File, key: Option<&MasterKey>) -> io::Result<Self> {
         let salt = random_salt();
         let (flags, file_key) = match key {
             Some(k) => (FLAG_ENCRYPTED, Some(k.derive_file_key(&salt))),
@@ -204,10 +214,35 @@ impl FrameWriter {
         out.write_all(&MAGIC)?;
         out.write_all(&[flags])?;
         out.write_all(&salt)?;
-        Ok(Self { out, salt, file_key, seq: 0, metrics: HashMap::new(), next_metric_id: 0 })
+        Ok(Self { out, salt, file_key, seq: 0, len: HEADER_LEN as u64, metrics: HashMap::new(), next_metric_id: 0 })
     }
 
-    fn intern(&mut self, name: &str) -> io::Result<u32> {
+    /// Opens a shard that is already written, to add records at its end. The salt comes from its header;
+    /// `seq` is the number of records it holds and `metrics` the names it defines, in the order of their ids:
+    /// the caller keeps both, so the shard is not read again.
+    pub(crate) fn reopen(path: &Path, key: Option<&MasterKey>, seq: u64, metrics: &[String]) -> io::Result<Self> {
+        let mut head = [0u8; HEADER_LEN];
+        File::open(path)?.read_exact(&mut head)?;
+        let encrypted = head[4] & FLAG_ENCRYPTED != 0;
+        if head[..4] != MAGIC || encrypted != key.is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a shard this key can append to"));
+        }
+        let mut salt = [0u8; 24];
+        salt.copy_from_slice(&head[5..]);
+        let file = OpenOptions::new().append(true).open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self {
+            out: BufWriter::with_capacity(64 * 1024, file),
+            salt,
+            file_key: key.map(|k| k.derive_file_key(&salt)),
+            seq,
+            len,
+            metrics: metrics.iter().enumerate().map(|(id, name)| (name.clone(), id as u32)).collect(),
+            next_metric_id: metrics.len() as u32,
+        })
+    }
+
+    pub(crate) fn intern(&mut self, name: &str) -> io::Result<u32> {
         if let Some(&id) = self.metrics.get(name) {
             return Ok(id);
         }
@@ -218,22 +253,33 @@ impl FrameWriter {
         Ok(id)
     }
 
-    fn write_record(&mut self, rec: &Record) -> io::Result<()> {
+    pub(crate) fn write_record(&mut self, rec: &Record) -> io::Result<()> {
         let payload = rec.encode();
         match &self.file_key {
-            Some(fk) => self.out.write_all(&encrypt_frame(fk, &self.salt, self.seq, &payload)?)?,
+            Some(fk) => {
+                let frame = encrypt_frame(fk, &self.salt, self.seq, &payload)?;
+                self.out.write_all(&frame)?;
+                self.len += frame.len() as u64;
+            }
             None => {
                 self.out.write_all(&(payload.len() as u32).to_le_bytes())?;
                 self.out.write_all(&crc32(&payload).to_le_bytes())?;
                 self.out.write_all(&payload)?;
+                self.len += 8 + payload.len() as u64;
             }
         }
         self.seq += 1;
         Ok(())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
         self.out.flush()
+    }
+
+    /// Flushes, and waits for the records to be on disk.
+    pub(crate) fn sync(&mut self) -> io::Result<()> {
+        self.out.flush()?;
+        self.out.get_ref().sync_data()
     }
 }
 
@@ -339,7 +385,7 @@ fn create_next_attempt(events_dir: &Path, shard: &str) -> io::Result<File> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not allocate unique attempt file"))
 }
 
-fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
     let tmp = parent.join(format!(".{fname}.{}.{}.tmp", std::process::id(), hex_encode(&random_salt()[..4])));
@@ -357,14 +403,14 @@ fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::{decrypt_frame, open_blob, HEADER_LEN};
+    use crate::crypto::{decrypt_frame, open_blob};
 
     fn temp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

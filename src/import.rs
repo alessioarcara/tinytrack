@@ -1,9 +1,10 @@
-use crate::crypto::MasterKey;
-use crate::format::LifecycleState;
-use crate::writer::{RunWriter, WriterConfig};
+use crate::crypto::{hex_encode, open_blob, seal_blob, MasterKey};
+use crate::format::{LifecycleState, Record, RunMeta};
+use crate::writer::{atomic_write, now_ms, store_media, FrameWriter, RunWriter, WriterConfig};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
-use std::io::Write;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::{env, fs, io};
@@ -821,6 +822,31 @@ fn earliest_path_time_ms(paths: &[PathBuf]) -> Option<u64> {
     best
 }
 
+/// Removes the shards of an imported run, all or all but `keep`.
+fn remove_import_shards(run_dir_path: &Path, keep: Option<&Path>) {
+    if let Ok(entries) = fs::read_dir(run_dir_path.join("events")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("r0000_a") && s.ends_with(".bin") && Some(entry.path().as_path()) != keep {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// On first import, seed meta.enc with the run's true creation timestamp (e.g. W&B createdAt
+/// or TensorBoard file time). If meta.enc already exists, preserve its original created_ms!
+fn seed_run_meta(run_dir_path: &Path, meta: &RunMeta, key: Option<&MasterKey>) -> io::Result<()> {
+    let meta_path = run_dir_path.join("meta.enc");
+    if meta_path.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(run_dir_path)?;
+    let json = serde_json::to_vec(meta).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    fs::write(&meta_path, seal_blob(key, &json)?)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_imported_run(
     out_dir: &Path,
@@ -839,33 +865,16 @@ fn write_imported_run(
     // never accumulate r0000_a0001.bin, r0000_a0002.bin, ... bloat on disk.
     let expected_dir = expected_run_dir_name(&project, &run_id, key.as_ref());
     let run_dir_path = out_dir.join(&expected_dir);
-    let events_dir = run_dir_path.join("events");
-    if let Ok(entries) = fs::read_dir(&events_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let s = name.to_string_lossy();
-            if s.starts_with("r0000_a") && s.ends_with(".bin") {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-    }
-    // On first import, seed meta.enc with the run's true creation timestamp (e.g. W&B createdAt
-    // or TensorBoard file time). If meta.enc already exists, preserve its original created_ms!
-    let meta_path = run_dir_path.join("meta.enc");
+    remove_import_shards(&run_dir_path, None);
     if let Some(ts) = created_ms {
-        if !meta_path.exists() {
-            fs::create_dir_all(&run_dir_path)?;
-            let meta = crate::format::RunMeta {
-                project: project.clone(),
-                id: run_id.clone(),
-                config: config.clone(),
-                tags: tags.clone(),
-                created_ms: ts,
-            };
-            let json = serde_json::to_vec(&meta)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            fs::write(&meta_path, crate::crypto::seal_blob(key.as_ref(), &json)?)?;
-        }
+        let meta = RunMeta {
+            project: project.clone(),
+            id: run_id.clone(),
+            config: config.clone(),
+            tags: tags.clone(),
+            created_ms: ts,
+        };
+        seed_run_meta(&run_dir_path, &meta, key.as_ref())?;
     }
     let writer = RunWriter::open(WriterConfig {
         root_dir: out_dir.to_path_buf(),
@@ -2125,13 +2134,32 @@ fn decode_summary_value(buf: &[u8]) -> Option<(String, SummaryPayload)> {
         .map(|v| (tag_name, SummaryPayload::Scalar(v)))
 }
 
-fn decode_tfevent_record(
-    buf: &[u8],
-    steps: &mut BTreeMap<u64, Vec<(String, f64)>>,
-    media: &mut Vec<(u64, String, String, Vec<u8>)>,
-) {
+struct TbScalar {
+    step: u64,
+    wall_ms: u64,
+    tag: String,
+    value: f64,
+}
+
+struct TbImage {
+    step: u64,
+    wall_ms: u64,
+    tag: String,
+    mime: String,
+    data: Vec<u8>,
+}
+
+/// What was read of the TensorBoard logs of a run, in the order it was written.
+#[derive(Default)]
+struct TbEvents {
+    scalars: Vec<TbScalar>,
+    images: Vec<TbImage>,
+}
+
+fn decode_tfevent_record(buf: &[u8], out: &mut TbEvents) {
     let mut pos = 0;
     let mut step: u64 = 0;
+    let mut wall_ms: u64 = 0;
     let mut summaries: Vec<&[u8]> = Vec::new();
 
     while pos < buf.len() {
@@ -2144,6 +2172,10 @@ fn decode_tfevent_record(
             (1, 1) => {
                 if pos + 8 > buf.len() {
                     break;
+                }
+                let secs = f64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
+                if secs.is_finite() && secs > 0.0 {
+                    wall_ms = (secs * 1000.0) as u64;
                 }
                 pos += 8;
             }
@@ -2172,6 +2204,10 @@ fn decode_tfevent_record(
         }
     }
 
+    // An event without a time of its own takes the time it is read at.
+    if wall_ms == 0 {
+        wall_ms = now_ms();
+    }
     for sum_buf in summaries {
         let mut spos = 0;
         while spos < sum_buf.len() {
@@ -2190,12 +2226,10 @@ fn decode_tfevent_record(
                 }
                 if let Some((metric, payload)) = decode_summary_value(&sum_buf[spos..spos + len]) {
                     match payload {
-                        SummaryPayload::Scalar(v) => {
-                            steps.entry(step).or_default().push((metric, v));
-                        }
-                        SummaryPayload::Image(bytes) => {
-                            let mime = detect_mime(&bytes, None);
-                            media.push((step, metric, mime, bytes));
+                        SummaryPayload::Scalar(value) => out.scalars.push(TbScalar { step, wall_ms, tag: metric, value }),
+                        SummaryPayload::Image(data) => {
+                            let mime = detect_mime(&data, None);
+                            out.images.push(TbImage { step, wall_ms, tag: metric, mime, data });
                         }
                     }
                 }
@@ -2207,23 +2241,275 @@ fn decode_tfevent_record(
     }
 }
 
-fn parse_tfevents_file(
-    path: &Path,
-    steps: &mut BTreeMap<u64, Vec<(String, f64)>>,
-    media: &mut Vec<(u64, String, String, Vec<u8>)>,
-) -> io::Result<()> {
-    let raw = fs::read(path)?;
+/// Reads the records of a TensorBoard log from `from` on, and returns where the last whole record ends: a
+/// record that is still being written is left for the next read.
+fn parse_tfevents_file(path: &Path, from: u64, out: &mut TbEvents) -> io::Result<u64> {
+    let mut file = fs::File::open(path)?;
+    file.seek(SeekFrom::Start(from))?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
     let mut pos = 0usize;
     while pos + 12 <= raw.len() {
         let len = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap()) as usize;
-        pos += 12;
-        if pos.saturating_add(len).saturating_add(4) > raw.len() {
+        let Some(end) = (pos + 12).checked_add(len).and_then(|e| e.checked_add(4)) else {
+            break;
+        };
+        if end > raw.len() {
             break;
         }
-        decode_tfevent_record(&raw[pos..pos + len], steps, media);
-        pos += len + 4;
+        decode_tfevent_record(&raw[pos + 12..end - 4], out);
+        pos = end;
     }
-    Ok(())
+    Ok(from + pos as u64)
+}
+
+/// How far a TensorBoard log was read.
+#[derive(Serialize, Deserialize)]
+struct TbLog {
+    name: String,
+    read: u64,
+    /// Hash of its first bytes: a log written again under the same name gives another one.
+    head: String,
+}
+
+/// A metric the shard defines, with the last step written for it.
+#[derive(Clone, Serialize, Deserialize)]
+struct TbMetric {
+    name: String,
+    last_step: u64,
+}
+
+/// Where the import of a TensorBoard run stopped: how far each log was read, and what the shard holds. With
+/// it the next import adds the new points at the end of the shard, without reading the logs or writing the
+/// shard again from their start.
+#[derive(Serialize, Deserialize)]
+struct TbCursor {
+    /// The logs, in name order.
+    logs: Vec<TbLog>,
+    salt: String,
+    shard_len: u64,
+    seq: u64,
+    /// The metrics, in the order of their ids in the shard.
+    metrics: Vec<TbMetric>,
+}
+
+const TB_CURSOR_FILE: &str = ".import_cursor";
+const TB_HEAD_LEN: u64 = 64;
+
+impl TbCursor {
+    fn load(run_dir_path: &Path, key: Option<&MasterKey>) -> Option<Self> {
+        let sealed = fs::read(run_dir_path.join(TB_CURSOR_FILE)).ok()?;
+        serde_json::from_slice(&open_blob(key, &sealed).ok()?).ok()
+    }
+
+    fn save(&self, run_dir_path: &Path, key: Option<&MasterKey>) -> io::Result<()> {
+        let json = serde_json::to_vec(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        atomic_write(&run_dir_path.join(TB_CURSOR_FILE), &seal_blob(key, &json)?)
+    }
+}
+
+fn tb_log_head(path: &Path, read: u64) -> Option<String> {
+    let mut head = vec![0u8; read.min(TB_HEAD_LEN) as usize];
+    if read > 0 {
+        fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    }
+    Some(hex_encode(&blake3::hash(&head).as_bytes()[..8]))
+}
+
+/// Reads the logs from where `known` stopped. `None`: the logs are not the ones `known` was taken on, or one
+/// of them cannot be read.
+fn read_new_tensorboard_events(files: &[PathBuf], known: &[TbLog]) -> Option<(Vec<TbLog>, TbEvents)> {
+    if files.len() < known.len() {
+        return None;
+    }
+    let mut events = TbEvents::default();
+    let mut logs = Vec::with_capacity(files.len());
+    for (i, file) in files.iter().enumerate() {
+        let name = file.file_name()?.to_string_lossy().into_owned();
+        let from = match known.get(i) {
+            Some(log) => {
+                let same = log.name == name
+                    && fs::metadata(file).ok()?.len() >= log.read
+                    && tb_log_head(file, log.read).as_ref() == Some(&log.head);
+                if !same {
+                    return None;
+                }
+                log.read
+            }
+            None => 0,
+        };
+        let read = parse_tfevents_file(file, from, &mut events).ok()?;
+        logs.push(TbLog { name, read, head: tb_log_head(file, read)? });
+    }
+    Some((logs, events))
+}
+
+/// Reads the logs from their start. A log that cannot be read counts as empty, and the others are imported.
+fn read_all_tensorboard_events(files: &[PathBuf]) -> (Vec<TbLog>, TbEvents) {
+    let mut events = TbEvents::default();
+    let mut logs = Vec::with_capacity(files.len());
+    for file in files {
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let read = parse_tfevents_file(file, 0, &mut events).unwrap_or(0);
+        let log = match tb_log_head(file, read) {
+            Some(head) => TbLog { name, read, head },
+            None => TbLog { name, read: 0, head: tb_log_head(file, 0).unwrap_or_default() },
+        };
+        logs.push(log);
+    }
+    (logs, events)
+}
+
+/// A file that says an import is writing this run. A second import of the same run at the same moment
+/// leaves the run alone: two of them would write the same record numbers in the same shard.
+struct ImportLock(PathBuf);
+
+/// An import that died leaves its lock behind: it is taken over after this long.
+const IMPORT_LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(600);
+
+impl ImportLock {
+    fn take(run_dir_path: &Path) -> Option<Self> {
+        let path = run_dir_path.join(".import_lock");
+        let age = fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|age| age > IMPORT_LOCK_STALE) {
+            let _ = fs::remove_file(&path);
+        }
+        fs::OpenOptions::new().write(true).create_new(true).open(&path).ok().map(|_| Self(path))
+    }
+}
+
+impl Drop for ImportLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Writes scalars and images at the end of a shard, each with the time TensorBoard wrote it at, and keeps
+/// `metrics` in step with what the shard defines.
+fn write_tensorboard_events(
+    fw: &mut FrameWriter,
+    run_dir_path: &Path,
+    key: Option<&MasterKey>,
+    mut events: TbEvents,
+    metrics: &mut Vec<TbMetric>,
+) -> io::Result<()> {
+    let mut intern = |fw: &mut FrameWriter, name: &str, step: Option<u64>| -> io::Result<u32> {
+        let id = fw.intern(name)?;
+        if id as usize == metrics.len() {
+            metrics.push(TbMetric { name: name.to_string(), last_step: 0 });
+        }
+        if let Some(step) = step {
+            metrics[id as usize].last_step = step;
+        }
+        Ok(id)
+    };
+    // The points of a step go in one record, and the records in step order: the reader does not sort the
+    // points of one shard.
+    events.scalars.sort_by_key(|s| s.step);
+    let mut scalars = events.scalars.iter().peekable();
+    while let Some(first) = scalars.next() {
+        let step = Some(first.step);
+        let mut values = vec![(intern(fw, &first.tag, step)?, first.value)];
+        while values.len() < u16::MAX as usize {
+            let Some(next) = scalars.next_if(|s| s.step == first.step) else { break };
+            values.push((intern(fw, &next.tag, step)?, next.value));
+        }
+        fw.write_record(&Record::ScalarBatch { step: first.step, wall_ms: first.wall_ms, values })?;
+    }
+    for image in events.images {
+        let rel_path = store_media(run_dir_path, key, image.step, &image.data)?;
+        let metric_id = intern(fw, &image.tag, None)?;
+        fw.write_record(&Record::MediaRef { step: image.step, wall_ms: image.wall_ms, metric_id, mime: image.mime, rel_path })?;
+    }
+    // The cursor is written after this, and must not say more than what the disk holds.
+    fw.sync()
+}
+
+/// Adds to the shard what the logs gained since `cursor`. `None`: the logs or the shard are not the ones the
+/// cursor was taken on, or a metric went back to an earlier step, and the run is imported from its start.
+fn append_tensorboard_run(
+    run_dir_path: &Path,
+    shard: &Path,
+    files: &[PathBuf],
+    key: Option<&MasterKey>,
+    cursor: TbCursor,
+) -> Option<TbCursor> {
+    let (logs, events) = read_new_tensorboard_events(files, &cursor.logs)?;
+    let names: Vec<String> = cursor.metrics.iter().map(|m| m.name.clone()).collect();
+    let mut fw = FrameWriter::reopen(shard, key, cursor.seq, &names).ok()?;
+    if fw.len != cursor.shard_len || hex_encode(&fw.salt) != cursor.salt {
+        return None;
+    }
+    let last_step: HashMap<&str, u64> = cursor.metrics.iter().map(|m| (m.name.as_str(), m.last_step)).collect();
+    if events.scalars.iter().any(|s| last_step.get(s.tag.as_str()).is_some_and(|last| s.step < *last)) {
+        return None;
+    }
+    let mut metrics = cursor.metrics.clone();
+    write_tensorboard_events(&mut fw, run_dir_path, key, events, &mut metrics).ok()?;
+    // Something else wrote to the shard in the meantime: it is written again under a new salt.
+    if fs::metadata(shard).ok()?.len() != fw.len {
+        return None;
+    }
+    Some(TbCursor { logs, salt: cursor.salt, shard_len: fw.len, seq: fw.seq, metrics })
+}
+
+/// Imports the run from the start of its logs, into a new shard that takes the place of the one before.
+fn rewrite_tensorboard_run(
+    run_dir_path: &Path,
+    shard: &Path,
+    run_id: &str,
+    files: &[PathBuf],
+    key: Option<&MasterKey>,
+) -> io::Result<TbCursor> {
+    let (logs, events) = read_all_tensorboard_events(files);
+    let created_ms = earliest_path_time_ms(files).unwrap_or_else(now_ms);
+    let walls = events.scalars.iter().map(|s| s.wall_ms).chain(events.images.iter().map(|i| i.wall_ms));
+    let finished_ms = walls.max().unwrap_or(created_ms);
+    let meta = RunMeta {
+        project: "tensorboard".to_string(),
+        id: run_id.to_string(),
+        config: Value::Object(Map::new()),
+        tags: Vec::new(),
+        created_ms,
+    };
+    seed_run_meta(run_dir_path, &meta, key)?;
+    // The new shard is written whole under another name, then takes the place of the old one in one step.
+    let whole = shard.with_extension("tmp");
+    fs::create_dir_all(run_dir_path.join("events"))?;
+    let mut fw = FrameWriter::new(fs::File::create(&whole)?, key)?;
+    let mut metrics = Vec::new();
+    // TensorBoard does not say when a run ends: it is marked finished at its last point, and the points
+    // that come later go after this record.
+    fw.write_record(&Record::Lifecycle { wall_ms: created_ms, state: LifecycleState::Started })?;
+    fw.write_record(&Record::Lifecycle { wall_ms: finished_ms, state: LifecycleState::Finished })?;
+    write_tensorboard_events(&mut fw, run_dir_path, key, events, &mut metrics)?;
+    fs::rename(&whole, shard)?;
+    remove_import_shards(run_dir_path, Some(shard));
+    Ok(TbCursor { logs, salt: hex_encode(&fw.salt), shard_len: fw.len, seq: fw.seq, metrics })
+}
+
+/// Imports one TensorBoard run from its logs, in name order. A run whose logs did not change is skipped by
+/// its import stamp; one whose logs grew gets the new points at the end of its shard.
+fn import_tensorboard_run(out_dir: &Path, run_id: &str, files: &[PathBuf], key: Option<&MasterKey>) -> io::Result<String> {
+    let stamp = compute_source_stamp(files);
+    if let Some(existing) = check_import_stamp(out_dir, "tensorboard", run_id, key, &stamp) {
+        return Ok(existing);
+    }
+    let run_dir = expected_run_dir_name("tensorboard", run_id, key);
+    let run_dir_path = out_dir.join(&run_dir);
+    let shard = run_dir_path.join("events").join("r0000_a0001.bin");
+    fs::create_dir_all(&run_dir_path)?;
+    let Some(_lock) = ImportLock::take(&run_dir_path) else {
+        return Ok(run_dir);
+    };
+    let appended = TbCursor::load(&run_dir_path, key).and_then(|c| append_tensorboard_run(&run_dir_path, &shard, files, key, c));
+    let cursor = match appended {
+        Some(cursor) => cursor,
+        None => rewrite_tensorboard_run(&run_dir_path, &shard, run_id, files, key)?,
+    };
+    cursor.save(&run_dir_path, key)?;
+    write_import_stamp(out_dir, &run_dir, &stamp);
+    Ok(run_dir)
 }
 
 fn collect_tfevents_dirs(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<PathBuf>>) {
@@ -2261,29 +2547,7 @@ pub fn convert_tensorboard_dir(
             .and_then(|s| s.to_str())
             .unwrap_or("tb-run")
             .to_string();
-        let stamp = compute_source_stamp(&[src.to_path_buf()]);
-        if let Some(existing) = check_import_stamp(out_dir, "tensorboard", &run_id, key.as_ref(), &stamp) {
-            return Ok(vec![existing]);
-        }
-        let mut steps = BTreeMap::new();
-        let mut media = Vec::new();
-        parse_tfevents_file(src, &mut steps, &mut media)?;
-        let tb_created_ms = earliest_path_time_ms(&[src.to_path_buf()]);
-        let dir_name = write_imported_run(
-            out_dir,
-            "tensorboard".to_string(),
-            run_id,
-            Value::Object(Map::new()),
-            Vec::new(),
-            Value::Object(Map::new()),
-            LifecycleState::Finished,
-            steps,
-            media,
-            key,
-            tb_created_ms,
-        )?;
-        write_import_stamp(out_dir, &dir_name, &stamp);
-        return Ok(vec![dir_name]);
+        return Ok(vec![import_tensorboard_run(out_dir, &run_id, &[src.to_path_buf()], key.as_ref())?]);
     }
 
     let mut groups: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
@@ -2305,33 +2569,7 @@ pub fn convert_tensorboard_dir(
             .map(|rel| rel.to_string_lossy().replace(['/', '\\'], "_"))
             .or_else(|| src.file_name().and_then(|s| s.to_str()).map(String::from))
             .unwrap_or_else(|| "tb-run".to_string());
-        let stamp = compute_source_stamp(&files);
-        if let Some(existing) = check_import_stamp(out_dir, "tensorboard", &run_id, key.as_ref(), &stamp) {
-            imported.push(existing);
-            continue;
-        }
-        let mut steps = BTreeMap::new();
-        let mut media = Vec::new();
-        for f in &files {
-            let _ = parse_tfevents_file(f, &mut steps, &mut media);
-        }
-
-        let tb_created_ms = earliest_path_time_ms(&files);
-        let dir_name = write_imported_run(
-            out_dir,
-            "tensorboard".to_string(),
-            run_id,
-            Value::Object(Map::new()),
-            Vec::new(),
-            Value::Object(Map::new()),
-            LifecycleState::Finished,
-            steps,
-            media,
-            key.clone(),
-            tb_created_ms,
-        )?;
-        write_import_stamp(out_dir, &dir_name, &stamp);
-        imported.push(dir_name);
+        imported.push(import_tensorboard_run(out_dir, &run_id, &files, key.as_ref())?);
     }
     Ok(imported)
 }
@@ -2511,6 +2749,194 @@ machine api.wandb.ai
         let s_acc = store.query_series(&[runs[0].run_dir.clone()], "val/acc", 0, 0.0, false);
         assert_eq!(s_acc[&runs[0].run_dir][0].step, 10);
         assert!((s_acc[&runs[0].run_dir][0].value - 0.875).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// One TensorBoard record: a scalar `tag` = `value` at `step`, written at `wall_secs`.
+    fn tb_scalar_record(step: u64, wall_secs: f64, tag: &str, value: f32) -> Vec<u8> {
+        tb_record(step, wall_secs, tag, Ok(value))
+    }
+
+    /// One TensorBoard record: `tag` at `step`, written at `wall_secs`, as a scalar or as an encoded image.
+    fn tb_record(step: u64, wall_secs: f64, tag: &str, payload: Result<f32, &[u8]>) -> Vec<u8> {
+        fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+            while v >= 0x80 {
+                out.push((v as u8 & 0x7f) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        fn pb_bytes(field: u64, data: &[u8], out: &mut Vec<u8>) {
+            pb_varint((field << 3) | 2, out);
+            pb_varint(data.len() as u64, out);
+            out.extend_from_slice(data);
+        }
+        let (mut val, mut sum, mut ev, mut rec) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        pb_bytes(1, tag.as_bytes(), &mut val);
+        match payload {
+            Ok(value) => {
+                pb_varint((2 << 3) | 5, &mut val);
+                val.extend_from_slice(&value.to_le_bytes());
+            }
+            Err(encoded) => {
+                let mut image = Vec::new();
+                pb_bytes(4, encoded, &mut image);
+                pb_bytes(4, &image, &mut val);
+            }
+        }
+        pb_bytes(1, &val, &mut sum);
+        pb_varint((1 << 3) | 1, &mut ev);
+        ev.extend_from_slice(&wall_secs.to_le_bytes());
+        pb_varint(2 << 3, &mut ev);
+        pb_varint(step, &mut ev);
+        pb_bytes(5, &sum, &mut ev);
+        rec.extend_from_slice(&(ev.len() as u64).to_le_bytes());
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        rec.extend_from_slice(&ev);
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        rec
+    }
+
+    fn tb_records(steps: std::ops::Range<u64>) -> Vec<u8> {
+        steps.flat_map(|s| tb_scalar_record(s, 1000.0 + s as f64, "train/loss", s as f32)).collect()
+    }
+
+    fn tb_test_dir(tag: &str) -> PathBuf {
+        let base = env::temp_dir().join(format!("tinytrack-tb-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("logs/exp1")).unwrap();
+        base
+    }
+
+    /// The (step, wall_ms, value) of `train/loss` as a store that is opened now reads them.
+    fn tb_loss(out: &Path, key: Option<&MasterKey>) -> Vec<(u64, u64, f64)> {
+        let mut store = crate::reader::Store::new(out.to_path_buf(), key.cloned());
+        store.refresh().unwrap();
+        let run = store.list_runs()[0].run_dir.clone();
+        store.query_series(&[run.clone()], "train/loss", 0, 0.0, false)[&run].iter().map(|p| (p.step, p.wall_ms, p.value)).collect()
+    }
+
+    #[test]
+    fn tensorboard_log_that_grew_gets_its_new_points_at_the_end_of_the_shard() {
+        for key in [None, Some(MasterKey::random())] {
+            let base = tb_test_dir(if key.is_some() { "grew-enc" } else { "grew" });
+            let (log, out) = (base.join("logs/exp1/events.out.tfevents.1.host"), base.join("out"));
+            fs::write(&log, tb_records(1..4)).unwrap();
+            let run = convert_tensorboard_dir(&base.join("logs"), &out, key.clone()).unwrap().remove(0);
+            let shard = out.join(&run).join("events/r0000_a0001.bin");
+            let first = fs::read(&shard).unwrap();
+
+            // The store stays open, as the one of the TUI: it reads the shard on from where it was.
+            let mut store = crate::reader::Store::new(out.clone(), key.clone());
+            let steps = |store: &mut crate::reader::Store| -> Vec<u64> {
+                store.refresh().unwrap();
+                store.query_series(&[run.clone()], "train/loss", 0, 0.0, false)[&run].iter().map(|p| p.step).collect()
+            };
+            assert_eq!(steps(&mut store), [1, 2, 3]);
+            assert_eq!(tb_loss(&out, key.as_ref())[0], (1, 1_001_000, 1.0), "a point keeps the time TensorBoard wrote it at");
+
+            // Two more records, and the first half of a third that is still being written.
+            let (whole, half) = (tb_records(4..6), tb_records(6..7));
+            let mut grown = fs::read(&log).unwrap();
+            grown.extend_from_slice(&whole);
+            grown.extend_from_slice(&half[..half.len() / 2]);
+            fs::write(&log, &grown).unwrap();
+            convert_tensorboard_dir(&base.join("logs"), &out, key.clone()).unwrap();
+            let second = fs::read(&shard).unwrap();
+            assert!(second.len() > first.len() && second.starts_with(&first), "the shard is added to, not written again");
+            assert_eq!(steps(&mut store), [1, 2, 3, 4, 5]);
+
+            grown.extend_from_slice(&half[half.len() / 2..]);
+            fs::write(&log, &grown).unwrap();
+            convert_tensorboard_dir(&base.join("logs"), &out, key.clone()).unwrap();
+            assert!(fs::read(&shard).unwrap().starts_with(&second));
+            assert_eq!(steps(&mut store), [1, 2, 3, 4, 5, 6]);
+
+            // An image that comes with the new records is kept as media of the run.
+            let png = b"\x89PNG\r\n\x1a\nimage";
+            grown.extend_from_slice(&tb_record(6, 1006.0, "eval/sample", Err(png)));
+            fs::write(&log, &grown).unwrap();
+            convert_tensorboard_dir(&base.join("logs"), &out, key.clone()).unwrap();
+            store.refresh().unwrap();
+            let media = store.list_runs()[0].media.clone();
+            assert_eq!(media.len(), 1);
+            assert_eq!((media[0].step, media[0].wall_ms, media[0].metric.as_str(), media[0].mime.as_str()), (6, 1_006_000, "eval/sample", "image/png"));
+            assert_eq!(store.read_media(&run, &media[0].rel_path).unwrap(), png);
+            assert_eq!(steps(&mut store), [1, 2, 3, 4, 5, 6]);
+
+            // What was added in four imports reads as what one import of the whole log gives.
+            let whole_out = base.join("whole");
+            convert_tensorboard_dir(&base.join("logs"), &whole_out, key.clone()).unwrap();
+            assert_eq!(tb_loss(&out, key.as_ref()), tb_loss(&whole_out, key.as_ref()));
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn tensorboard_run_that_another_import_is_writing_is_left_alone() {
+        let base = tb_test_dir("locked");
+        let (log, out) = (base.join("logs/exp1/events.out.tfevents.1.host"), base.join("out"));
+        fs::write(&log, tb_records(1..4)).unwrap();
+        let run = convert_tensorboard_dir(&base.join("logs"), &out, None).unwrap().remove(0);
+        let (shard, lock) = (out.join(&run).join("events/r0000_a0001.bin"), out.join(&run).join(".import_lock"));
+        let first = fs::read(&shard).unwrap();
+        assert!(!lock.exists(), "an import that ended leaves no lock");
+
+        fs::write(&log, tb_records(1..6)).unwrap();
+        fs::write(&lock, b"").unwrap();
+        assert_eq!(convert_tensorboard_dir(&base.join("logs"), &out, None).unwrap(), [run.clone()]);
+        assert_eq!(fs::read(&shard).unwrap(), first);
+
+        fs::remove_file(&lock).unwrap();
+        convert_tensorboard_dir(&base.join("logs"), &out, None).unwrap();
+        assert_eq!(tb_loss(&out, None).len(), 5);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tensorboard_log_that_cannot_be_read_does_not_stop_the_import_of_the_other_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tb_test_dir("unreadable");
+        let closed = base.join("logs/exp1/events.out.tfevents.1.host");
+        fs::create_dir_all(base.join("logs/exp2")).unwrap();
+        fs::write(&closed, tb_records(1..4)).unwrap();
+        fs::write(base.join("logs/exp2/events.out.tfevents.1.host"), tb_records(1..4)).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let out = base.join("out");
+        let runs = convert_tensorboard_dir(&base.join("logs"), &out, None).unwrap();
+        assert_eq!(runs.len(), 2);
+        let mut store = crate::reader::Store::new(out.clone(), None);
+        store.refresh().unwrap();
+        let series = store.query_series(&runs, "train/loss", 0, 0.0, false);
+        assert_eq!((series[&runs[0]].len(), series[&runs[1]].len()), (0, 3));
+
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tensorboard_log_that_was_replaced_or_went_back_in_steps_is_imported_from_its_start() {
+        let base = tb_test_dir("replaced");
+        let (log, out) = (base.join("logs/exp1/events.out.tfevents.1.host"), base.join("out"));
+        fs::write(&log, tb_records(1..4)).unwrap();
+        let run = convert_tensorboard_dir(&base.join("logs"), &out, None).unwrap().remove(0);
+        let shard = out.join(&run).join("events/r0000_a0001.bin");
+        let first = fs::read(&shard).unwrap();
+
+        // Another log under the same name, longer than what was read of the first.
+        fs::write(&log, tb_records(10..16)).unwrap();
+        convert_tensorboard_dir(&base.join("logs"), &out, None).unwrap();
+        assert!(!fs::read(&shard).unwrap().starts_with(&first));
+        assert_eq!(tb_loss(&out, None).iter().map(|p| p.0).collect::<Vec<_>>(), [10, 11, 12, 13, 14, 15]);
+
+        // The training restarts from a checkpoint and logs step 12 again: the points stay in step order.
+        let mut grown = fs::read(&log).unwrap();
+        grown.extend_from_slice(&tb_records(12..13));
+        fs::write(&log, &grown).unwrap();
+        convert_tensorboard_dir(&base.join("logs"), &out, None).unwrap();
+        assert_eq!(tb_loss(&out, None).iter().map(|p| p.0).collect::<Vec<_>>(), [10, 11, 12, 12, 13, 14, 15]);
         let _ = fs::remove_dir_all(&base);
     }
 
