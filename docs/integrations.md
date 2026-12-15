@@ -156,7 +156,7 @@ tt swanlab my-user/my-project
 tt convert swanlab my-user/my-project/exp-01
 ```
 
-Inside `tt`, W&B runs load in **2 phases** (fast scalars appear first, followed by background media download with an optional confirmation modal & `Never ask again`).
+Inside `tt`, W&B runs load in **2 phases** (fast scalars appear first, followed by background media download with an optional confirmation modal & `Never ask again`). A W&B run that did not change since it was pulled is left alone: at each refresh only the list of runs is asked for, and the history of those that changed.
 
 ## Ad-Hoc CSV / TSV / JSONL Plotting (`tt view`)
 
