@@ -1403,7 +1403,7 @@ const LEVELDB_REC_HDR: usize = 7;
 
 fn read_pb_str<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a str> {
     let len = read_pb_varint(buf, pos)? as usize;
-    if *pos + len > buf.len() {
+    if len > buf.len() - *pos {
         return None;
     }
     let s = std::str::from_utf8(&buf[*pos..*pos + len]).ok()?;
@@ -1413,7 +1413,7 @@ fn read_pb_str<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a str> {
 
 fn read_pb_bytes<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     let len = read_pb_varint(buf, pos)? as usize;
-    if *pos + len > buf.len() {
+    if len > buf.len() - *pos {
         return None;
     }
     let slice = &buf[*pos..*pos + len];
@@ -1948,7 +1948,7 @@ fn skip_pb_field(buf: &[u8], pos: &mut usize, wire_type: u8) -> Option<()> {
         }
         2 => {
             let len = read_pb_varint(buf, pos)? as usize;
-            if *pos + len > buf.len() {
+            if len > buf.len() - *pos {
                 return None;
             }
             *pos += len;
@@ -1980,7 +1980,7 @@ fn decode_tensor_scalar(buf: &[u8]) -> Option<f64> {
             (1, 0) => dtype = read_pb_varint(buf, &mut pos)?,
             (4, 2) => {
                 let len = read_pb_varint(buf, &mut pos)? as usize;
-                if pos + len > buf.len() {
+                if len > buf.len() - pos {
                     return None;
                 }
                 content = Some(&buf[pos..pos + len]);
@@ -1995,7 +1995,7 @@ fn decode_tensor_scalar(buf: &[u8]) -> Option<f64> {
             }
             (5, 2) => {
                 let len = read_pb_varint(buf, &mut pos)? as usize;
-                if pos + len > buf.len() {
+                if len > buf.len() - pos {
                     return None;
                 }
                 if len >= 4 {
@@ -2012,7 +2012,7 @@ fn decode_tensor_scalar(buf: &[u8]) -> Option<f64> {
             }
             (6, 2) => {
                 let len = read_pb_varint(buf, &mut pos)? as usize;
-                if pos + len > buf.len() {
+                if len > buf.len() - pos {
                     return None;
                 }
                 if len >= 8 {
@@ -2052,7 +2052,7 @@ fn decode_summary_image(buf: &[u8]) -> Option<Vec<u8>> {
         let wire = (tag & 7) as u8;
         if field == 4 && wire == 2 {
             let len = read_pb_varint(buf, &mut pos)? as usize;
-            if pos + len > buf.len() {
+            if len > buf.len() - pos {
                 return None;
             }
             return Some(buf[pos..pos + len].to_vec());
@@ -2076,7 +2076,7 @@ fn decode_summary_value(buf: &[u8]) -> Option<(String, SummaryPayload)> {
         match (field, wire) {
             (1, 2) => {
                 let len = read_pb_varint(buf, &mut pos)? as usize;
-                if pos + len > buf.len() {
+                if len > buf.len() - pos {
                     return None;
                 }
                 tag_name = String::from_utf8_lossy(&buf[pos..pos + len]).into_owned();
@@ -2091,7 +2091,7 @@ fn decode_summary_value(buf: &[u8]) -> Option<(String, SummaryPayload)> {
             }
             (4, 2) => {
                 let len = read_pb_varint(buf, &mut pos)? as usize;
-                if pos + len > buf.len() {
+                if len > buf.len() - pos {
                     return None;
                 }
                 if let Some(bytes) = decode_summary_image(&buf[pos..pos + len]) {
@@ -2103,7 +2103,7 @@ fn decode_summary_value(buf: &[u8]) -> Option<(String, SummaryPayload)> {
             }
             (8, 2) => {
                 let len = read_pb_varint(buf, &mut pos)? as usize;
-                if pos + len > buf.len() {
+                if len > buf.len() - pos {
                     return None;
                 }
                 if val.is_none() {
@@ -2158,7 +2158,7 @@ fn decode_tfevent_record(
                     break;
                 };
                 let len = len as usize;
-                if pos + len > buf.len() {
+                if len > buf.len() - pos {
                     break;
                 }
                 summaries.push(&buf[pos..pos + len]);
@@ -2185,7 +2185,7 @@ fn decode_tfevent_record(
                     break;
                 };
                 let len = len as usize;
-                if spos + len > sum_buf.len() {
+                if len > sum_buf.len() - spos {
                     break;
                 }
                 if let Some((metric, payload)) = decode_summary_value(&sum_buf[spos..spos + len]) {
@@ -2511,6 +2511,47 @@ machine api.wandb.ai
         let s_acc = store.query_series(&[runs[0].run_dir.clone()], "val/acc", 0, 0.0, false);
         assert_eq!(s_acc[&runs[0].run_dir][0].step, 10);
         assert!((s_acc[&runs[0].run_dir][0].value - 0.875).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tensorboard_record_with_a_length_past_its_end_is_dropped_and_the_others_are_read() {
+        fn tfrecord(payload: &[u8], out: &mut Vec<u8>) {
+            out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        // step, then a summary with one value: the tag `loss` and a simple_value.
+        fn scalar(step: u8, value: f32) -> Vec<u8> {
+            let mut val = vec![0x0A, 4, b'l', b'o', b's', b's', 0x15];
+            val.extend_from_slice(&value.to_le_bytes());
+            let mut ev = vec![0x10, step, 0x2A, val.len() as u8 + 2, 0x0A, val.len() as u8];
+            ev.extend_from_slice(&val);
+            ev
+        }
+        // A summary (field 5) of 2^64 - 1 bytes, and an unknown field (3) of 2^64 - 11: added to the position
+        // they wrapped around, past the check, into a slice out of range and into the same field read forever.
+        let summary_too_long = [0x2A, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+        let unknown_too_long = [0x1A, 0xF5, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+
+        let mut log = Vec::new();
+        tfrecord(&scalar(1, 0.5), &mut log);
+        tfrecord(&summary_too_long, &mut log);
+        tfrecord(&unknown_too_long, &mut log);
+        tfrecord(&scalar(2, 0.25), &mut log);
+
+        let base = env::temp_dir().join(format!("tinytrack-tb-malformed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("logs/exp1")).unwrap();
+        fs::write(base.join("logs/exp1/events.out.tfevents.1.host"), &log).unwrap();
+        let out = base.join("out");
+        let run = convert_tensorboard_dir(&base.join("logs"), &out, None).unwrap().remove(0);
+
+        let mut store = crate::reader::Store::new(out.clone(), None);
+        store.refresh().unwrap();
+        let loss = &store.query_series(std::slice::from_ref(&run), "loss", 0, 0.0, false)[&run];
+        assert_eq!(loss.iter().map(|p| (p.step, p.value)).collect::<Vec<_>>(), [(1, 0.5), (2, 0.25)]);
         let _ = fs::remove_dir_all(&base);
     }
 
