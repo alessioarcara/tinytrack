@@ -3438,13 +3438,49 @@ struct PullResult {
     out_dir: PathBuf,
     focus_single: bool,
     include_media: bool,
-    remote_pull: Option<RemoteRef>,
+    live: Option<LiveSource>,
     outcome: Result<Vec<String>, String>,
+}
+
+/// What a live pull reads again at each refresh: a project or run of a remote API, or a TensorBoard logdir
+/// on this machine.
+#[derive(Clone)]
+enum LiveSource {
+    Remote(RemoteRef),
+    TensorBoard(PathBuf),
+}
+
+impl LiveSource {
+    /// The shortest wait between two refreshes: a remote API is not asked more often than every 10s.
+    fn min_secs(&self) -> u64 {
+        match self {
+            LiveSource::Remote(_) => 10,
+            LiveSource::TensorBoard(_) => 1,
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            LiveSource::Remote(r) => match r.run_id {
+                Some(ref rid) => format!("{}/{}/{}", r.entity, r.project, rid),
+                None => format!("{}/{}", r.entity, r.project),
+            },
+            LiveSource::TensorBoard(logdir) => logdir.display().to_string(),
+        }
+    }
+
+    fn pull(&self, provider: &str, out_dir: &Path, key: Option<MasterKey>, include_media: bool) -> io::Result<Vec<String>> {
+        match self {
+            LiveSource::Remote(remote) if provider == "wandb" => pull_wandb_with_opts(remote, out_dir, key, include_media),
+            LiveSource::Remote(remote) => pull_swanlab(remote, out_dir, key),
+            LiveSource::TensorBoard(logdir) => convert_tensorboard_dir(logdir, out_dir, key),
+        }
+    }
 }
 
 struct ActiveRemotePull {
     provider: &'static str,
-    remote: RemoteRef,
+    source: LiveSource,
     stop: Arc<AtomicBool>,
     sync_secs: Arc<AtomicU64>,
     force_now: Arc<AtomicBool>,
@@ -3958,7 +3994,7 @@ impl App {
     fn start_remote_pull_loop(
         &mut self,
         provider: &'static str,
-        remote: RemoteRef,
+        source: LiveSource,
         out_dir: PathBuf,
         include_media: bool,
     ) {
@@ -3976,16 +4012,18 @@ impl App {
         let syncing_bg = Arc::clone(&syncing);
         let media_dl_bg = Arc::clone(&media_downloading);
         let updated_bg = Arc::clone(&updated);
-        let remote_bg = remote.clone();
+        let source_bg = source.clone();
+        let min_secs = source.min_secs();
         let key = self.key.clone();
         let store = self.source.store();
 
         thread::spawn(move || {
             // Phase 2 for W&B: immediately fetch media in background after fast scalar load
-            if provider == "wandb" && include_media && !stop_bg.load(Ordering::Relaxed) {
+            let media_phase = provider == "wandb" && matches!(source_bg, LiveSource::Remote(_));
+            if media_phase && include_media && !stop_bg.load(Ordering::Relaxed) {
                 media_dl_bg.store(true, Ordering::Relaxed);
                 syncing_bg.store(true, Ordering::Relaxed);
-                if pull_wandb_with_opts(&remote_bg, &out_dir, key.clone(), true).is_ok() {
+                if source_bg.pull(provider, &out_dir, key.clone(), true).is_ok() {
                     if let Ok(mut s) = store.lock() {
                         let _ = s.refresh();
                     }
@@ -4002,17 +4040,12 @@ impl App {
                 }
                 let forced = force_bg.swap(false, Ordering::SeqCst);
                 let secs = sync_bg.load(Ordering::Relaxed);
-                let due = secs > 0 && last_pull.elapsed() >= Duration::from_secs(secs.max(10));
+                let due = secs > 0 && last_pull.elapsed() >= Duration::from_secs(secs.max(min_secs));
                 if !forced && !due {
                     continue;
                 }
                 syncing_bg.store(true, Ordering::Relaxed);
-                let res = if provider == "wandb" {
-                    pull_wandb_with_opts(&remote_bg, &out_dir, key.clone(), include_media)
-                } else {
-                    pull_swanlab(&remote_bg, &out_dir, key.clone())
-                };
-                if res.is_ok() {
+                if source_bg.pull(provider, &out_dir, key.clone(), include_media).is_ok() {
                     if let Ok(mut s) = store.lock() {
                         let _ = s.refresh();
                     }
@@ -4025,7 +4058,7 @@ impl App {
 
         self.active_remote_pull = Some(ActiveRemotePull {
             provider,
-            remote,
+            source,
             stop,
             sync_secs,
             force_now,
@@ -4115,11 +4148,17 @@ impl App {
 
         thread::spawn(move || {
             let mut focus_single = false;
-            let mut remote_pull: Option<RemoteRef> = None;
+            let mut live: Option<LiveSource> = None;
             let expanded = expand_tilde_path(&spec);
             let outcome: Result<Vec<String>, String> =
                 if provider == "tensorboard" {
-                    convert_tensorboard_dir(&expanded, &out_dir, key).map_err(|e| e.to_string())
+                    // The logdir is read again at each refresh: the new points of a training that is still
+                    // writing show without opening it again.
+                    let res = convert_tensorboard_dir(&expanded, &out_dir, key);
+                    if res.is_ok() {
+                        live = Some(LiveSource::TensorBoard(expanded.clone()));
+                    }
+                    res.map_err(|e| e.to_string())
                 } else if provider == "wandb" && expanded.exists() {
                     convert_wandb_dir(&expanded, &out_dir, key).map_err(|e| e.to_string())
                 } else {
@@ -4134,7 +4173,7 @@ impl App {
                                 pull_swanlab(&remote, &out_dir, key)
                             };
                             if res.is_ok() {
-                                remote_pull = Some(remote);
+                                live = Some(LiveSource::Remote(remote));
                             }
                             res.map_err(|e| e.to_string())
                         }
@@ -4147,7 +4186,7 @@ impl App {
                 out_dir,
                 focus_single,
                 include_media,
-                remote_pull,
+                live,
                 outcome,
             });
         });
@@ -4618,8 +4657,9 @@ impl App {
                             dir: res.spec,
                             ssh: None,
                         });
-                        if let Some(remote) = res.remote_pull {
-                            self.start_remote_pull_loop(res.provider, remote, res.out_dir, res.include_media);
+                        if let Some(source) = res.live {
+                            let min_secs = source.min_secs();
+                            self.start_remote_pull_loop(res.provider, source, res.out_dir, res.include_media);
                             if secs == 0 {
                                 self.set_toast(
                                     format!("✓ Loaded {n} run(s) from {} (auto-sync paused)", res.provider),
@@ -4630,7 +4670,7 @@ impl App {
                                     format!(
                                         "✓ Loaded {n} run(s) from {} (live sync every {}s)",
                                         res.provider,
-                                        secs.max(10)
+                                        secs.max(min_secs)
                                     ),
                                     false,
                                 );
@@ -8164,11 +8204,7 @@ impl App {
     fn draw_header(&mut self, f: &mut Frame, area: Rect) {
         let snap = self.source.status();
         let src = if let Some(ref rp) = self.active_remote_pull {
-            let target = match rp.remote.run_id {
-                Some(ref rid) => format!("{}/{}/{}", rp.remote.entity, rp.remote.project, rid),
-                None => format!("{}/{}", rp.remote.entity, rp.remote.project),
-            };
-            format!("{} {}", rp.provider, truncate(&target, 36))
+            format!("{} {}", rp.provider, truncate(&rp.source.label(), 36))
         } else if snap.mode == "ssh" {
             format!("ssh: {}", truncate(&snap.ssh, 36))
         } else {
@@ -11657,6 +11693,44 @@ pub fn run_tui(opts: TuiLaunchOpts, key: Option<MasterKey>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tensorboard_logdir_pulled_again_gets_the_points_written_since() {
+        // One TensorBoard record: `loss` = 0.5 at `step`.
+        fn record(step: u8) -> Vec<u8> {
+            let mut val = vec![0x0A, 4, b'l', b'o', b's', b's', 0x15];
+            val.extend_from_slice(&0.5f32.to_le_bytes());
+            let mut ev = vec![0x10, step, 0x2A, val.len() as u8 + 2, 0x0A, val.len() as u8];
+            ev.extend_from_slice(&val);
+            let mut rec = (ev.len() as u64).to_le_bytes().to_vec();
+            rec.extend_from_slice(&[0; 4]);
+            rec.extend_from_slice(&ev);
+            rec.extend_from_slice(&[0; 4]);
+            rec
+        }
+        let base = env::temp_dir().join(format!("tinytrack-tb-live-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("logs/exp1")).unwrap();
+        let (log, out) = (base.join("logs/exp1/events.out.tfevents.1.host"), base.join("out"));
+        let source = LiveSource::TensorBoard(base.join("logs"));
+        assert_eq!(source.min_secs(), 1, "a logdir on this machine is not held to the 10s of a remote API");
+
+        let mut written: Vec<u8> = (1..4).flat_map(record).collect();
+        fs::write(&log, &written).unwrap();
+        let run = source.pull("tensorboard", &out, None, false).unwrap().remove(0);
+        let mut store = Store::new(out.clone(), None);
+        let mut points = || {
+            store.refresh().unwrap();
+            store.query_series(std::slice::from_ref(&run), "loss", 0, 0.0, false)[&run].len()
+        };
+        assert_eq!(points(), 3);
+
+        written.extend((4..6).flat_map(record));
+        fs::write(&log, &written).unwrap();
+        assert_eq!(source.pull("tensorboard", &out, None, false).unwrap(), [run.clone()]);
+        assert_eq!(points(), 5);
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn parse_slash_commands() {
